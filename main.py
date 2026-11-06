@@ -66,7 +66,7 @@ elif MODE == 1:
 
 else:
    # cam = cv2.VideoCapture(r"E:\T1\T1228\Eating\2023-02-28_18_39_35.071.mp4")#can change
-    cam = cv2.VideoCapture(r"C:\Users\evely\lepord_basketball\MS_2022_高鼎揚\demo\poster_new.mp4")
+    cam = cv2.VideoCapture(r"C:\Users\evely\lepord_basketball\MS_2022_高鼎揚\demo\test_video\IMG_7596.MOV")
     rate = int(cam.get(cv2.CAP_PROP_FPS))
       # CHECK SAVED VIDEO RESOLUTION
     ret_check, frame_check = cam.read()
@@ -90,10 +90,10 @@ print("fps:", rate)
 # ---------------------------------------------------------------
 
 SRC = [
-    [1552.0, 821.0],
-    [1005.0, 768.0],
-    [500.0, 810.0],
-    [1159.0, 897.0],
+    [1506.0, 727.0],
+    [1000.0, 691.0],
+    [514.0, 741.0],
+    [1101.0, 808.0],
 ]
 
 calib = CourtCalibrator(SRC)
@@ -157,118 +157,201 @@ def smooth_court_position(track_id, raw_x, raw_y):
     smooth_pos = np.mean(history, axis=0)
     return float(smooth_pos[0]), float(smooth_pos[1])
 
-# === 升級：投籃出手點綁定、歷史時光機與小地圖特效變數 ===
-active_shot_info = None      # 紀錄當前出手瞬間的 {"shooter_id", "shot_pos", "shot_zone"}
-last_completed_shot = None   # 紀錄剛結束的投籃結果（供小地圖顯示特效用）
-shot_display_timer = 0       # 控制 SCORE! 文字在小地圖上停留的幀數
-was_detecting_shot = False   # 追蹤上一幀是否正在偵測投籃
+# ===============================================================
+# 【新增】1. 球衣顏色身分判定 (預設：紅色 = kid 小朋友 / 白色 = adult 球員)
+# ===============================================================
+# 若未來更換球衣顏色，只需修改這裡的 HSV (Hue: 0~180, Sat: 0~255, Val: 0~255) 範圍：
+# ===============================================================
+# 【升級】免調色！自動深淺球衣身分判定 (大人 = 黑/深藍等深色，小孩 = 任何較淺色)
+# ===============================================================
+player_role_history = {}
+player_darkness_Now = {}  # 紀錄當下場上每個人的上衣「感知亮度分數」
 
-# 保存過去 45 幀 (約 1.5 秒) 的場上狀態，用來回推「真正出手瞬間」的人與位置
-HISTORY_MAX_LEN = int(max(rate * 1.5, 45))
-court_history_buffer = deque(maxlen=HISTORY_MAX_LEN)
-
-
-def find_true_shooter_and_release_pos(history_buf, calib, fallback_id, fallback_pos):
+def get_torso_lightness_score(frame_bgr, bbox, scene_median_v=128.0):
     """
-    從歷史緩衝區往回找：
-    1. 在球飛到籃框前的 12 ~ 40 幀內，誰離籃球最近（球在人框的上半部附近）？
-    2. 鎖定該名球員在「出手瞬間」的 2D 球場座標，徹底解決定位延遲與抓錯人的問題！
+    計算上衣正中央的「感知亮度分數 (Lightness Score)」：
+    數值越低代表越深色 (黑/深藍 -> adult)，數值越高代表越淺色 (白/灰/綠/黃/紅/淺藍 -> kid)。
     """
-    if len(history_buf) == 0:
-        pos = fallback_pos or [0.5, 0.5]
-        return fallback_id, pos, get_court_zone(pos[0], pos[1], calib)
+    if frame_bgr is None:
+        return 50.0
 
-    # 取得過去的歷史幀（排除最近 8 幀，因為最近 8 幀球已經在籃框旁了）
-    hist_list = list(history_buf)
-    search_end = max(len(hist_list) - 8, 1)
-    search_start = max(len(hist_list) - 40, 0)
-    search_window = hist_list[search_start:search_end]
+    fh, fw = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = bbox
+    w, h = x2 - x1, y2 - y1
 
-    if len(search_window) == 0:
-        search_window = hist_list
+    # 取上衣胸腹正中央 (寬 32%~68%, 高 20%~46%)，避開頭臉、手臂與下半身球褲
+    tx1 = int(np.clip(x1 + 0.32 * w, 0, fw - 1))
+    tx2 = int(np.clip(x1 + 0.68 * w, 0, fw - 1))
+    ty1 = int(np.clip(y1 + 0.20 * h, 0, fh - 1))
+    ty2 = int(np.clip(y1 + 0.46 * h, 0, fh - 1))
 
-    best_candidate = None
-    min_ball_player_dist = float("inf")
+    if tx2 <= tx1 + 2 or ty2 <= ty1 + 2:
+        return 50.0
 
-    # 在出手時間窗內，尋找「籃球」與「球員上半身/頭頂」最接近的那一瞬間
-    for snap in search_window:
-        balls = snap["balls"]
-        players = snap["players"]
-        if not balls or not players:
-            continue
+    torso_bgr = frame_bgr[ty1:ty2, tx1:tx2]
+    torso_hsv = cv2.cvtColor(torso_bgr, cv2.COLOR_BGR2HSV)
+    torso_lab = cv2.cvtColor(torso_bgr, cv2.COLOR_BGR2LAB)
 
-        for (bx, by), b_rad in balls:
-            for p in players:
-                px1, py1, px2, py2 = p["bbox"]
-                pw = max(px2 - px1, 1.0)
-                ph = max(py2 - py1, 1.0)
+    # 1. 取 LAB 空間的 L 通道 (人眼感知亮度 0~255) 與 HSV 的 V 通道中位數
+    med_L = float(np.median(torso_lab[:, :, 0]))
+    med_V = float(np.median(torso_hsv[:, :, 2]))
+    base_lightness = 0.6 * med_L + 0.4 * med_V
 
-                # 球員出手點通常在頭頂附近：(中心點 X, 框頂部 Y)
-                hand_x = (px1 + px2) / 2.0
-                hand_y = py1 + 0.15 * ph
+    # 2. 深藍色 (Navy Blue) 特徵識別：若色相落在藍色區間 (H: 95~135) 且非高明度淺藍，壓低亮度分數使其歸為深色
+    h_ch, s_ch, v_ch = torso_hsv[:, :, 0], torso_hsv[:, :, 1], torso_hsv[:, :, 2]
+    navy_mask = (h_ch >= 95) & (h_ch <= 135) & (s_ch >= 45) & (v_ch <= 145)
+    navy_ratio = float(np.count_nonzero(navy_mask)) / float(h_ch.size)
 
-                # 計算球與球員出手點的像素距離（以球員身高正規化，避免遠近影響）
-                dist_norm = np.hypot(bx - hand_x, by - hand_y) / ph
+    if navy_ratio > 0.30:
+        base_lightness -= 28.0  # 深藍色球衣直接視為深色系 (adult)
 
-                # 條件：球必須在球員頭頂上方或上半身合理範圍內 (距離 < 1.2 倍身高)
-                if dist_norm < 1.2 and dist_norm < min_ball_player_dist:
-                    min_ball_player_dist = dist_norm
-                    best_candidate = {
-                        "shooter_id": p["track_id"],
-                        "shot_pos": p["pos"],  # 這就是出手瞬間他踩在地板上的真實座標！
-                    }
+    # 3. 根據當下畫面環境光 (scene_median_v) 進行正規化補償，抗陽光/陰影變化
+    norm_lightness = base_lightness * (128.0 / max(scene_median_v, 40.0))
+    return float(norm_lightness)
 
-    # Case A: 成功在歷史幀中找到持球出手的球員與當下座標！
-    if best_candidate is not None:
-        sid = best_candidate["shooter_id"]
-        spos = best_candidate["shot_pos"]
-        return sid, spos, get_court_zone(spos[0], spos[1], calib)
 
-    # Case B: 如果出手瞬間球剛好沒被 YOLO 偵測到（模糊），
-    # 我們退一步抓取「約 20 幀前（約 0.7 秒前，球剛出手時）」場上主球員的位置，解決跑位延遲！
-    release_snap = hist_list[max(len(hist_list) - 22, 0)]
-    for p in release_snap["players"]:
-        if p["track_id"] == fallback_id:
-            spos = p["pos"]
-            return fallback_id, spos, get_court_zone(spos[0], spos[1], calib)
-
-    if len(release_snap["players"]) > 0:
-        p0 = release_snap["players"][0]
-        return p0["track_id"], p0["pos"], get_court_zone(p0["pos"][0], p0["pos"][1], calib)
-
-    pos = fallback_pos or [0.5, 0.5]
-    return fallback_id, pos, get_court_zone(pos[0], pos[1], calib)
-
-def get_court_zone(x01, y01, calib):
+def classify_all_players_roles(frame_bgr, tracked_xyxy, tracked_ids):
     """
-    配合新版 court_calib1027.py：
-    (0,0) = 半場底線左角, (1,1) = 半場中線右角 (底線在 y01 = 0.0)
+    一次評估場上所有球員的深淺：
+    - 若場上有深有淺 (高低差 > 18)，自動取場上最大與最小的「中間值」切開大人與小孩！
+    - 若場上只有同色系或單人，則使用環境光校正後的通用分界線 (78.0)。
+    """
+    if frame_bgr is None or len(tracked_ids) == 0:
+        return {}
+
+    # 快速抽樣環境光亮度 (每 8 像素取樣一次，不耗效能)
+    small_gray = cv2.cvtColor(frame_bgr[::8, ::8], cv2.COLOR_BGR2GRAY)
+    scene_v = float(np.median(small_gray))
+
+    scores = {}
+    for i, t_id in enumerate(tracked_ids):
+        tid = int(t_id)
+        bbox = [int(v) for v in tracked_xyxy[i]]
+        scores[tid] = get_torso_lightness_score(frame_bgr, bbox, scene_median_v=scene_v)
+
+    # 決定分界門檻：若場上同時有深衣人與淺衣人，自動以兩者中點切分！
+    vals = list(scores.values())
+    min_s, max_s = min(vals), max(vals)
+    if len(vals) >= 2 and (max_s - min_s) >= 18.0:
+        threshold = (min_s + max_s) / 2.0
+    else:
+        threshold = 78.0  # 單人或同色系時的自動環境光基準線
+
+    roles_out = {}
+    for tid, s_val in scores.items():
+        raw_role = "adult" if s_val < threshold else "kid"
+
+        # 15 幀滑動投票平滑化，防止轉身時跳動
+        if tid not in player_role_history:
+            player_role_history[tid] = deque(maxlen=15)
+        player_role_history[tid].append(raw_role)
+        votes = player_role_history[tid]
+        roles_out[tid] = "kid" if votes.count("kid") > (len(votes) / 2.0) else "adult"
+
+    return roles_out
+
+
+# === 升級版 V3：超穩定「持球快取」與「0.5秒飛行屏蔽」演算法 ===
+active_shot_info = None      
+last_completed_shot = None   
+shot_display_timer = 0       
+was_detecting_shot = False   
+
+history_buffer = deque(maxlen=90)
+ball_owners = deque(maxlen=90)
+
+SPOT_SHORT_LABEL = {
+    "left_corner": "L-Corner",   # 左底
+    "left_wing": "L-45",         # 左 45 度
+    "center": "Center",          # 中間
+    "right_wing": "R-45",        # 右 45 度
+    "right_corner": "R-Corner"   # 右底
+}
+
+def build_20_court_spots(calib):
+    """
+    建立場上固定的 20 個投籃點座標 (單位：公尺與 0~1 正規化座標)
+    回傳結構: {"kid": [10個點...], "adult": [10個點...]}
     """
     c = calib.cfg
     W, L = c["court_w"], c["court_l"]
-    
-    # 將 0~1 正規化座標轉回真實公尺 (x_m, y_m)
-    x_m = x01 * W
-    y_m = y01 * L
+    hoop_x, hoop_y = W / 2.0, c["basket_from_baseline"]  # (7.5m, 1.575m)
 
-    # 1. 禁區判斷 (Paint)
-    px0 = (W - c["paint_w"]) / 2.0
-    px1 = px0 + c["paint_w"]
-    if px0 <= x_m <= px1 and 0.0 <= y_m <= c["paint_l"]:
-        return "level_1"  # 禁區
+    # 5 個方位對應的角度 (以籃框往中線方向為 0 度，左負右正)
+    angles_deg = [
+        ("left_corner", -82.0),   # 左底
+        ("left_wing",   -45.0),   # 左 45 度
+        ("center",        0.0),   # 中間
+        ("right_wing",   45.0),   # 右 45 度
+        ("right_corner", 82.0),   # 右底
+    ]
 
-    # 2. 三分線判斷 (以籃框公尺座標為圓心)
-    hoop_x_m = W / 2.0
-    hoop_y_m = c["basket_from_baseline"]
-    dist_m = np.hypot(x_m - hoop_x_m, y_m - hoop_y_m)
+    # 定義 4 種距離半徑 (公尺) — 若現場貼點位置不同，可直接微調這 4 個數字！
+    radii_config = {
+        "kid": {
+            "level_1": 1.50,   # 小朋友 L1：籃下 (離框 1.5m)
+            "level_2": 3.20,   # 小朋友 L2：罰球線內一步 (離框 3.2m)
+        },
+        "adult": {
+            "level_1": 4.225,  # 成人 L1：罰球線距離 (離框 4.225m)
+            "level_2": c["three_r"],  # 成人 L2：三分線 (6.75m)
+        }
+    }
 
-    if dist_m >= c["three_r"] or x_m <= c["three_corner"] or x_m >= (W - c["three_corner"]):
-        return "level_3"  # 三分線外
+    spots_db = {"kid": [], "adult": []}
 
-    # 3. 其餘為中距離
-    return "level_2"
+    for role, levels_dict in radii_config.items():
+        for level_name, r_m in levels_dict.items():
+            for spot_name, deg in angles_deg:
+                rad = np.radians(deg)
+                x_m = hoop_x + r_m * np.sin(rad)
+                y_m = hoop_y + r_m * np.cos(rad)
 
-def apply_person_lock_to_result(result_dict, calibrator):
+                # 特例處理：成人三分線的「左底 / 右底」不能超出球場邊線，對齊底角三分線
+                if role == "adult" and level_name == "level_2" and "corner" in spot_name:
+                    x_m = c["three_corner"] if "left" in spot_name else (W - c["three_corner"])
+                    y_m = hoop_y  # 與籃框同高的底角位置
+
+                # 確保點位在球場合理範圍內
+                x_m = float(np.clip(x_m, 0.5, W - 0.5))
+                y_m = float(np.clip(y_m, 0.5, L - 0.5))
+
+                spots_db[role].append({
+                    "role": role,
+                    "level": level_name,
+                    "spot": spot_name,
+                    "x_m": x_m,
+                    "y_m": y_m,
+                    "pos_01": [round(x_m / W, 4), round(y_m / L, 4)]
+                })
+
+    return spots_db
+
+# 初始化建立 20 個固定點位資料庫
+COURT_20_SPOTS = build_20_court_spots(calib)
+
+
+def get_court_zone(x01, y01, calib, role="adult"):
+    """
+    計算球員座標 (x01, y01) 距離該身分 (kid 或 adult) 10 個固定點中的哪一個點最近！
+    回傳: (level_str, spot_str)
+    """
+    c = calib.cfg
+    x_m = x01 * c["court_w"]
+    y_m = y01 * c["court_l"]
+
+    role_key = "kid" if role == "kid" else "adult"
+    candidate_spots = COURT_20_SPOTS[role_key]
+
+    # 找出歐氏距離最短的點位
+    best_spot = min(
+        candidate_spots,
+        key=lambda s: np.hypot(x_m - s["x_m"], y_m - s["y_m"])
+    )
+
+    return best_spot["level"], best_spot["spot"]
+
+def apply_person_lock_to_result(result_dict, calibrator, frame=None):
     global locked_track_id
 
     if result_dict is None or "person_boxes" not in result_dict:
@@ -327,8 +410,13 @@ def apply_person_lock_to_result(result_dict, calibrator):
         locked_track_id = int(tracked.tracker_id[best_idx])
         print(f"[TRACKER] Locked main player ID: {locked_track_id}")
 
-    # 3. 整理場上所有球員的追蹤資料與平滑座標
+    # 3. 整理場上所有球員的追蹤資料、平滑座標與「自動深淺球衣身分 (kid / adult)」
     players_list = []
+    result_dict["player_role"] = "adult"  # 預設主球員身分
+
+    # 一次算出場上所有人的深淺球衣身分 (深色=adult, 淺色=kid)
+    roles_map = classify_all_players_roles(frame, tracked.xyxy, tracked.tracker_id)
+
     for i in range(len(tracked)):
         t_id = int(tracked.tracker_id[i])
         x1, y1, x2, y2 = tracked.xyxy[i]
@@ -338,23 +426,36 @@ def apply_person_lock_to_result(result_dict, calibrator):
         foot_y = float(y2) - 0.05 * h
 
         if calibrator is not None:
-            # 這裡重新轉一次供畫面顯示用，可以安全使用 clamp=True
             rx, ry = calibrator.map_pixel_to_topdown(foot_x, foot_y, clamp=True)
             sx, sy = smooth_court_position(t_id, rx, ry)
         else:
             sx, sy = 0.5, 0.5
 
+        bbox_int = [int(x1), int(y1), int(x2), int(y2)]
+        role = roles_map.get(t_id, "adult")
+
+        # 每一幀即時算出該名球員當下最接近 20 點中的哪個 Level 與 5 大方位
+        if calibrator is not None:
+            curr_level, curr_spot = get_court_zone(sx, sy, calibrator, role=role)
+        else:
+            curr_level, curr_spot = "level_1", "center"
+
         player_info = {
             "track_id": t_id,
+            "role": role,          # 'kid' (淺色) 或 'adult' (深色)
+            "level": curr_level,   # 'level_1' 或 'level_2'
+            "spot": curr_spot,     # 'left_corner', 'left_wing', 'center', 'right_wing', 'right_corner'
             "pos": [round(sx, 4), round(sy, 4)],
-            "bbox": [int(x1), int(y1), int(x2), int(y2)]
+            "bbox": bbox_int
         }
         players_list.append(player_info)
 
+        # 同步更新主球員（當下出發/投籃者）的座標與身分
         if t_id == locked_track_id:
             result_dict["locked_person_bbox"] = [float(x1), float(y1), float(x2), float(y2)]
             result_dict["locked_person_pixel"] = [float(foot_x), float(foot_y)]
             result_dict["player_pos"] = [round(sx, 4), round(sy, 4)]
+            result_dict["player_role"] = role  # 直接提供主球員的身分給 Unity
 
     result_dict["players"] = players_list
     return result_dict
@@ -466,7 +567,7 @@ while True:
         if MODE == 2 and not ret:
             # cam = cv2.VideoCapture("poster.mp4")
             cam = cv2.VideoCapture(
-                r"C:\Users\evely\lepord_basketball\MS_2022_高鼎揚\demo\poster_new.mp4")
+                r"C:\Users\evely\lepord_basketball\MS_2022_高鼎揚\demo\test_video\IMG_7596.MOV")
             ret, frame = cam.read()
 
             if rate != int(cam.get(cv2.CAP_PROP_FPS)):
@@ -502,160 +603,247 @@ while True:
     # shot analysis
     delay, result = scoreDetectionMod.predict(frame)
 
-    # apply person lock after prediction
-    result = apply_person_lock_to_result(result, calib)
+# apply person lock & jersey color classification after prediction
+    result = apply_person_lock_to_result(result, calib, frame)
 
-# ===============================================================
-# 【升級】紀錄每幀歷史快照 + 智慧回溯「真正出手球員 & 出手瞬間位置」
-# ===============================================================
-    # 0. 將當下這一幀的「所有球員位置」與「籃球位置」存入歷史時光機
-    court_history_buffer.append({
-        "frame_cnt": result.get("frame_cnt", 0),
-        "players": [
-            {"track_id": p["track_id"], "pos": list(p["pos"]), "bbox": list(p["bbox"])}
-            for p in result.get("players", [])
-        ],
-        "balls": list(result.get("ball_list", []))
+    # ===============================================================
+    # 【升級 V3 + 球衣身分】每幀紀錄歷史位置、身分與「持球狀態」
+    # ===============================================================
+    current_players_dict = {
+        p["track_id"]: {"pos": list(p["pos"]), "role": p["role"]}
+        for p in result.get("players", [])
+    }
+    history_buffer.append({
+        "frame": img_counter,
+        "players": current_players_dict
     })
+
+    # 嚴格判斷當下誰拿著球
+    for (bx, by), brad in result.get("ball_list", []):
+        for p in result.get("players", []):
+            px1, py1, px2, py2 = p["bbox"]
+            if (px1 - 20) <= bx <= (px2 + 20) and (py1 - 40) <= by <= py2:
+                ball_owners.append({
+                    "frame": img_counter,
+                    "id": p["track_id"],
+                    "role": p["role"],
+                    "pos": list(p["pos"])
+                })
+                break
 
     is_detecting = result.get("is_detecting_shot", False)
 
-    # 1. 當球剛飛進籃框區域 (Rising Edge)，立刻啟動時光機回溯 0.5~1.2 秒前的出手瞬間！
+    # 1. 當球剛飛進籃框區域 (Rising Edge)，啟動回溯！
     if is_detecting and not was_detecting_shot:
-        shooter_id, shooter_pos, zone = find_true_shooter_and_release_pos(
-            court_history_buffer,
-            calib,
-            fallback_id=locked_track_id,
-            fallback_pos=result.get("player_pos")
-        )
+        shooter_id = None
+        shooter_pos = None
+        shooter_role = result.get("player_role", "adult")
 
+        # 尋找 15~90 幀前最後一個真正持球的人
+        valid_owners = [o for o in ball_owners if (img_counter - 90) <= o["frame"] <= (img_counter - 15)]
+
+        if valid_owners:
+            best_owner = valid_owners[-1]
+            shooter_id = best_owner["id"]
+            shooter_pos = best_owner["pos"]
+            shooter_role = best_owner["role"]
+            print(f"[SHOT TRIGGER] 🏀 持球紀錄鎖定 ID:{shooter_id} ({shooter_role}) | 回溯 {img_counter - best_owner['frame']} 幀!")
+        else:
+            # 備案：以當下鎖定的主球員為準，強制倒轉 25 幀 (約 0.8秒) 抓取位置與身分
+            shooter_id = locked_track_id
+            target_frame = img_counter - 25
+            for snap in reversed(history_buffer):
+                if snap["frame"] <= target_frame:
+                    if shooter_id in snap["players"]:
+                        shooter_pos = snap["players"][shooter_id]["pos"]
+                        shooter_role = snap["players"][shooter_id]["role"]
+                    break
+            
+            if shooter_pos is None:
+                shooter_pos = result.get("player_pos") or [0.5, 0.5]
+            print(f"[SHOT TRIGGER] ⚠️ 主球員備案 ID:{shooter_id} ({shooter_role}) | 倒轉 25 幀抓取位置!")
+
+        zone, spot = get_court_zone(shooter_pos[0], shooter_pos[1], calib, role=shooter_role)
         active_shot_info = {
             "shooter_id": shooter_id,
+            "shooter_role": shooter_role,
             "shot_pos": shooter_pos,
-            "shot_zone": zone
+            "shot_zone": zone,   # "level_1" 或 "level_2"
+            "shot_spot": spot    # 5個方位: left_corner, left_wing, center, right_wing, right_corner
         }
-        print(f"[SHOT TRIGGER] 回溯鎖定出手！球員 ID:{shooter_id} | 出手瞬間位置:{shooter_pos} | 區域:{zone}")
+        print(f"[SHOT TRIGGER] 鎖定 ID:{shooter_id} ({shooter_role}) | 點位: {spot} x {zone}")
 
     was_detecting_shot = is_detecting
 
     # ===============================================================
-    # 2. 當投籃結果出爐時 (shot_type != "idle")，把出手快照綁進 result 並觸發特效！
+    # 2. 當投籃結果出爐時 (shot_type != "idle")，把出手快照與身分綁進 result！
     # ===============================================================
     if result["shot_type"] != "idle":
         if active_shot_info is not None:
             result["shooter_id"] = active_shot_info["shooter_id"]
+            result["shooter_role"] = active_shot_info["shooter_role"]
             result["shot_pos"] = active_shot_info["shot_pos"]
             result["shot_zone"] = active_shot_info["shot_zone"]
+            result["shot_spot"] = active_shot_info["shot_spot"]
         else:
-            # 備案：若沒抓到觸發瞬間，直接從歷史時光機回溯出手球員與位置
-            sid, spos, szone = find_true_shooter_and_release_pos(
-                court_history_buffer,
-                calib,
-                fallback_id=locked_track_id,
-                fallback_pos=result.get("player_pos")
-            )
-            result["shooter_id"] = sid
-            result["shot_pos"] = spos
-            result["shot_zone"] = szone
+            role_now = result.get("player_role", "adult")
+            curr_pos = result.get("player_pos") or [0.5, 0.5]
+            zone_now, spot_now = get_court_zone(curr_pos[0], curr_pos[1], calib, role=role_now)
+            result["shooter_id"] = locked_track_id
+            result["shooter_role"] = role_now
+            result["shot_pos"] = curr_pos
+            result["shot_zone"] = zone_now
+            result["shot_spot"] = spot_now
 
-        # 儲存結果供 2D 小地圖顯示特效 (顯示 45 幀，約 1.5 秒)
         last_completed_shot = {
-            "result": result["shot_result"],   # 'score' 或 'miss'
+            "result": result["shot_result"],
             "type": result["shot_type"],
             "pos": result["shot_pos"],
-            "zone": result["shot_zone"],
-            "id": result["shooter_id"]
+            "zone": f"{result['shot_spot']}/{result['shot_zone']}",
+            "id": result["shooter_id"],
+            "role": result["shooter_role"]
         }
         shot_display_timer = 45
-        active_shot_info = None  # 重置等待下一球
+        active_shot_info = None  
     else:
-        # 平時非投籃結算幀，給予預設空值以固定 JSON 格式
         result["shooter_id"] = None
+        result["shooter_role"] = result.get("player_role", "adult")
         result["shot_pos"] = None
         result["shot_zone"] = "idle"
+        result["shot_spot"] = "idle"
 
-# === 升級版：符合新版坐標系（底線在下方）的 2D 小地圖 ===
+# === 升級版：顯示 5 大方位分界線、KID/ADULT 身分與 Level 1/2 的 2D 小地圖 ===
     vis_frame = frame.copy()
-    minimap = np.zeros((340, 340, 3), dtype=np.uint8)
+    # 稍微加寬小地圖畫布 (420x380)，讓球員旁邊的文字不會超出邊界
+    minimap = np.zeros((380, 420, 3), dtype=np.uint8)
     
-    margin = 30
+    margin_x = 70
+    margin_y = 40
     map_size = 280
-    cv2.rectangle(minimap, (margin, margin), (margin + map_size, margin + map_size), (100, 100, 100), 2)
+    cv2.rectangle(minimap, (margin_x, margin_y), (margin_x + map_size, margin_y + map_size), (100, 100, 100), 2)
 
-    # 1. 標示四個角點方位 (對應新版: TL, TR 在上方靠近中線，BL, BR 在下方靠近底線)
-    cv2.putText(minimap, "TL (FT-Left)", (margin, margin - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1)
-    cv2.putText(minimap, "TR (FT-Right)", (margin + map_size - 95, margin - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1)
-    cv2.putText(minimap, "BL (Base-Left)", (margin, margin + map_size + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1)
-    cv2.putText(minimap, "BR (Base-Right)", (margin + map_size - 110, margin + map_size + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1)
-
-    # 2. 畫出禁區外框在小地圖上的位置 (底線在下方 y01 = 0，往上延伸到罰球線)
     c = calib.cfg
-    px0_01 = ((c["court_w"] - c["paint_w"]) / 2.0) / c["court_w"]
-    px1_01 = px0_01 + (c["paint_w"] / c["court_w"])
-    py_top_01 = c["paint_l"] / c["court_l"]  # 罰球線高度比例
+    W, L = c["court_w"], c["court_l"]
 
-    p_tl_x = int(px0_01 * map_size) + margin
-    p_tl_y = int((1.0 - py_top_01) * map_size) + margin  # 罰球線在上方
-    p_br_x = int(px1_01 * map_size) + margin
-    p_br_y = margin + map_size                          # 底線在最下方
-    cv2.rectangle(minimap, (p_tl_x, p_tl_y), (p_br_x, p_br_y), (60, 200, 60), 1)
-
-    # 3. 畫出 HOOP 位置 (位於小地圖下方底線中央)
+    # 1. 計算籃框在小地圖上的像素座標 (位於下方底線中央)
     hoop_x01 = 0.5
-    hoop_y01 = c["basket_from_baseline"] / c["court_l"]  # 距離底線約 1.575m
-    hoop_mx = int(hoop_x01 * map_size) + margin
-    hoop_my = int((1.0 - hoop_y01) * map_size) + margin  # 讓 y 靠近下方
+    hoop_y01 = c["basket_from_baseline"] / L
+    hoop_mx = int(hoop_x01 * map_size) + margin_x
+    hoop_my = int((1.0 - hoop_y01) * map_size) + margin_y
 
-    cv2.circle(minimap, (hoop_mx, hoop_my), 8, (0, 100, 255), -1)
-    cv2.putText(minimap, "HOOP", (hoop_mx - 22, hoop_my + 22), 
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 140, 255), 1)
+    # 2. 【更新】在小地圖上畫出固定的 20 個投籃點位 (Kids 10點 = 粉紫圈 / Adults 10點 = 暗青圈)
+    for r_key, s_list in COURT_20_SPOTS.items():
+        dot_color = (110, 70, 160) if r_key == "kid" else (140, 110, 40)
+        for s in s_list:
+            sx01, sy01 = s["pos_01"]
+            smx = int(sx01 * map_size) + margin_x
+            smy = int((1.0 - sy01) * map_size) + margin_y
+            # 畫出空心小圓點代表場上的 20 個定點膠帶位置
+            cv2.circle(minimap, (smx, smy), 4, dot_color, 1)
 
-    # 4. 畫出所有追蹤到的球員 (y 越接近 0 在下方，越接近 1 在上方)
+    # 在小地圖邊緣標示 5 個方位名稱
+    cv2.putText(minimap, "L-Corner", (margin_x - 62, margin_y + map_size - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 150, 150), 1)
+    cv2.putText(minimap, "L-45", (margin_x - 40, margin_y + 90), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1)
+    cv2.putText(minimap, "Center", (hoop_mx - 22, margin_y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (150, 150, 150), 1)
+    cv2.putText(minimap, "R-45", (margin_x + map_size + 6, margin_y + 90), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1)
+    cv2.putText(minimap, "R-Corner", (margin_x + map_size + 5, margin_y + map_size - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 150, 150), 1)
+    # 3. 畫出禁區外框與 HOOP
+    px0_01 = ((W - c["paint_w"]) / 2.0) / W
+    px1_01 = px0_01 + (c["paint_w"] / W)
+    py_top_01 = c["paint_l"] / L
+
+    p_tl_x = int(px0_01 * map_size) + margin_x
+    p_tl_y = int((1.0 - py_top_01) * map_size) + margin_y
+    p_br_x = int(px1_01 * map_size) + margin_x
+    p_br_y = margin_y + map_size
+    cv2.rectangle(minimap, (p_tl_x, p_tl_y), (p_br_x, p_br_y), (50, 160, 50), 1)
+
+    cv2.circle(minimap, (hoop_mx, hoop_my), 7, (0, 100, 255), -1)
+    cv2.putText(minimap, "HOOP", (hoop_mx - 18, hoop_my + 20), 
+                cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 140, 255), 1)
+
+    # 4. 畫出所有追蹤到的球員：同時顯示 [KID/ADULT]、[L1/L2] 與 [5大位置]
     for p in result.get("players", []):
         bx1, by1, bx2, by2 = p["bbox"]
         t_id = p["track_id"]
-        px, py = p["pos"]  # py: 0=底線(下), 1=中線(上)
+        role_str = p.get("role", "adult").upper()               # KID 或 ADULT
+        lvl_str = "L1" if p.get("level") == "level_1" else "L2" # L1 或 L2
+        spot_str = SPOT_SHORT_LABEL.get(p.get("spot"), "Center")
+        px, py = p["pos"]
 
-        color = (0, 255, 0) if t_id == locked_track_id else (255, 150, 0)
+        # 顏色區分：主球員亮綠色；其他球員 KID 用粉紅色、ADULT 用橘藍色
+        if t_id == locked_track_id:
+            color = (0, 255, 0)
+        else:
+            color = (140, 100, 255) if role_str == "KID" else (255, 160, 0)
+
+        # 在原圖畫框並標示：ID:1 [KID] L1 | L-45
+        label_vis = f"ID:{t_id} [{role_str}] {lvl_str} | {spot_str}"
         cv2.rectangle(vis_frame, (bx1, by1), (bx2, by2), color, 2)
-        cv2.putText(vis_frame, f"ID:{t_id} ({px:.2f},{py:.2f})", (bx1, by1 - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
+        cv2.putText(vis_frame, label_vis, (bx1, max(by1 - 10, 20)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
-        map_x = int(px * map_size) + margin
-        map_y = int((1.0 - py) * map_size) + margin  # 正確對應：py越大(越靠近中線)畫在越上方
-        cv2.circle(minimap, (map_x, map_y), 8, color, -1)
-        cv2.putText(minimap, f"ID:{t_id}", (map_x + 10, map_y + 4),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        # 在 2D 小地圖畫點並標示兩行資訊：
+        # 第一行：ID:1(KID)
+        # 第二行：L-45 / L1
+        map_x = int(px * map_size) + margin_x
+        map_y = int((1.0 - py) * map_size) + margin_y
+        cv2.circle(minimap, (map_x, map_y), 7, color, -1)
+        cv2.putText(minimap, f"ID:{t_id}({role_str})", (map_x + 9, map_y - 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
+        cv2.putText(minimap, f"{spot_str}/{lvl_str}", (map_x + 9, map_y + 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (180, 255, 180), 1)
 
-    # 5. 畫出當前正在投籃的出手點 (若有)
+    # 5. 畫出當前正在投籃的鎖定出手點 (SHOOTING...)
     if active_shot_info is not None:
         spx, spy = active_shot_info["shot_pos"]
-        smx = int(spx * map_size) + margin
-        smy = int((1.0 - spy) * map_size) + margin
+        smx = int(spx * map_size) + margin_x
+        smy = int((1.0 - spy) * map_size) + margin_y
+        s_role = active_shot_info.get("shooter_role", "adult").upper()
+        s_lvl = "L1" if active_shot_info.get("shot_zone") == "level_1" else "L2"
+        s_spot = SPOT_SHORT_LABEL.get(active_shot_info.get("shot_spot"), "Center")
+
         cv2.circle(minimap, (smx, smy), 6, (0, 255, 255), -1)
         cv2.line(minimap, (smx, smy), (hoop_mx, hoop_my), (0, 200, 200), 1)
-        cv2.putText(minimap, "SHOOTING...", (margin + 5, margin + map_size - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+        cv2.putText(minimap, f"SHOOTING: {s_role} | {s_spot} ({s_lvl})", (15, margin_y + map_size + 32),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 255), 1)
 
-    # 6. 投籃結果出爐後的特效
+    # 6. 投籃結果出爐後的特效 (顯示 SCORE! / MISS + 人物身分 + 位置 + Level)
     if shot_display_timer > 0 and last_completed_shot is not None:
         shot_display_timer -= 1
         spx, spy = last_completed_shot["pos"]
-        smx = int(spx * map_size) + margin
-        smy = int((1.0 - spy) * map_size) + margin
+        smx = int(spx * map_size) + margin_x
+        smy = int((1.0 - spy) * map_size) + margin_y
+
+        c_role = last_completed_shot.get("role", "adult").upper()
+        # 解析剛剛存的 zone 資訊
+        raw_z = last_completed_shot.get("zone", "center/level_1")
+        if "/" in raw_z:
+            sp_key, lv_key = raw_z.split("/", 1)
+        else:
+            sp_key, lv_key = "center", raw_z
+        c_spot = SPOT_SHORT_LABEL.get(sp_key, sp_key)
+        c_lvl = "L1" if lv_key == "level_1" else "L2"
 
         if last_completed_shot["result"] == "score":
             res_color = (0, 255, 0)
-            res_text = f"SCORE! ({last_completed_shot['zone']})"
+            res_title = f"SCORE! [{c_role}]"
         else:
             res_color = (0, 0, 255)
-            res_text = f"MISS ({last_completed_shot['zone']})"
+            res_title = f"MISS [{c_role}]"
 
+        res_sub = f"Spot: {c_spot} | {c_lvl}"
+
+        # 畫出手點與連線
         cv2.circle(minimap, (smx, smy), 7, (0, 165, 255), -1)
-        cv2.circle(minimap, (smx, smy), 9, res_color, 2)
+        cv2.circle(minimap, (smx, smy), 10, res_color, 2)
         cv2.line(minimap, (smx, smy), (hoop_mx, hoop_my), res_color, 2)
-        cv2.putText(minimap, res_text, (hoop_mx - 65, hoop_my - 18),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, res_color, 2)
+
+        # 在小地圖上方與底部清楚印出結算資訊
+        cv2.putText(minimap, res_title, (hoop_mx - 65, hoop_my - 18),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.58, res_color, 2)
+        cv2.putText(minimap, res_sub, (85, margin_y + map_size + 32),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, res_color, 2)
 
     cv2.imshow("Tracking Verification", cv2.resize(vis_frame, (960, 540)))
     cv2.imshow("2D Court Minimap", minimap)
@@ -693,7 +881,7 @@ while True:
 
         elif MODE == 2:
             cam = cv2.VideoCapture(
-               r"C:\Users\evely\lepord_basketball\MS_2022_高鼎揚\demo\poster_new.mp4")
+               r"C:\Users\evely\lepord_basketball\MS_2022_高鼎揚\demo\test_video\IMG_7596.MOV")
             ret, frame = cam.read()
 
             if rate != int(cam.get(cv2.CAP_PROP_FPS)):
