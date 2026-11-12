@@ -1,9 +1,8 @@
 from multiprocessing.pool import TERMINATE
-from court_calib import CourtCalibrator, select_source_ui, pick_video_file
+from court_calib import CourtCalibrator, select_source_ui, pick_video_file, get_src_for_frame
 
 # ---------------------------------------------------------------
-# 透過UI選擇影像來源
-# 修正球場左右側問題(可選擇從底線的視角或是從中場看的視角為基準)
+# 程式一啟動就先跳出 UI，選擇輸入來源 
 # ---------------------------------------------------------------
 _SELECTION = select_source_ui(default_mode=2, allow_ndi=True)
 if _SELECTION is None:
@@ -22,7 +21,7 @@ import threading
 import numpy as np
 from pynput import keyboard
 from ndi.ndi_connect import startConnect, refreshFrame
-from ScoreDetectionModule import ScoreDetectionModule, SOCK_IMG_SIZE
+from ScoreDetectionModule1112 import ScoreDetectionModule, SOCK_IMG_SIZE
 
 
 TERMINATE_BACKEND = False
@@ -99,24 +98,28 @@ print("fps:", rate)
 
 # ---------------------------------------------------------------
 # CALIBRATION
-# Use only SRC directly.
-# These points must match the frame size/view that ScoreDetectionModule uses.
-# Order: BL, BR, TR, TL  (左右 = 站在中線面向籃框看過去的左右)
+# 啟動時先在「實際要處理的第一張畫面」上點禁區四個角，SRC 會自動更新並存到 src_points.json。
+# 順序：BL, BR, TR, TL（左右 = 站在中線面向籃框看過去的左右）
+# 啟動選單取消勾選「先校正球場」，就會直接使用上次存的 SRC。
 # ---------------------------------------------------------------
+_calib_frame = frame_check if MODE == 2 else frame
 
-# 左右改成「站在中線面向籃框看過去」之後，BL/BR 與 TR/TL 的順序要左右對調：
-SRC = [
-    [689.0, 656.0],
-    [1215.0, 656.0],
-    [1360.0, 751.0],
-    [540.0, 750.0],
-]
+SRC = get_src_for_frame(_calib_frame, recalibrate=_SELECTION.get("recalibrate", True))
+if SRC is None:
+    print("[CALIB] No SRC available (cancelled). Exit.")
+    raise SystemExit
 
 calib = CourtCalibrator(SRC)
-print("[CALIB] CourtCalibrator initialized with SRC directly.")
+print("[CALIB] CourtCalibrator initialized.")
 
 
 scoreDetectionMod = ScoreDetectionModule(rate-5, calib=calib)
+
+# 視窗改成可以用滑鼠拖曳調整大小 (WINDOW_NORMAL)，畫面會跟著縮放
+cv2.namedWindow("Tracking Verification", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+cv2.resizeWindow("Tracking Verification", 960, 540)
+cv2.namedWindow("2D Court Minimap", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+cv2.resizeWindow("2D Court Minimap", 420, 380)
 
 
 data_ready = False
@@ -174,7 +177,11 @@ def smooth_court_position(track_id, raw_x, raw_y):
     return float(smooth_pos[0]), float(smooth_pos[1])
 
 # ===============================================================
-# 深淺球衣身分判定 (大人 = 黑/深藍等深色，小孩 = 任何較淺色)
+# 【新增】1. 球衣顏色身分判定 (預設：紅色 = kid 小朋友 / 白色 = adult 球員)
+# ===============================================================
+# 若未來更換球衣顏色，只需修改這裡的 HSV (Hue: 0~180, Sat: 0~255, Val: 0~255) 範圍：
+# ===============================================================
+# 【升級】免調色！自動深淺球衣身分判定 (大人 = 黑/深藍等深色，小孩 = 任何較淺色)
 # ===============================================================
 player_role_history = {}
 player_darkness_Now = {}  # 紀錄當下場上每個人的上衣「感知亮度分數」
@@ -345,7 +352,7 @@ COURT_20_SPOTS = build_20_court_spots(calib)
 
 def get_court_zone(x01, y01, calib, role="adult"):
     """
-    計算球員座標 (x01, y01) 距離該身分 (kid 或 adult) 10 個固定點中的哪一個點最近
+    計算球員座標 (x01, y01) 距離該身分 (kid 或 adult) 10 個固定點中的哪一個點最近！
     回傳: (level_str, spot_str)
     """
     c = calib.cfg
@@ -688,8 +695,15 @@ while True:
     was_detecting_shot = is_detecting
 
     # ===============================================================
-    # 2. 當投籃結果出爐時 (shot_type != "idle")，把出手快照與身分綁進 result
+    # 2. 當投籃結果出爐時 (shot_type != "idle")，把出手快照與身分綁進 result！
     # ===============================================================
+    # shot_type == "others"：模型判不出是哪一種投籃（傳球經過籃框時常出現），當作沒有投籃
+    if result["shot_type"] == "others":
+        print(f"[FILTER] frame {result['frame_cnt']}: shot_type='others' -> 視為非投籃 (pred={result.get('pred')})")
+        result["shot_type"] = "idle"
+        result["shot_result"] = "idle"
+        result["ball_status"] = "idle"
+
     if result["shot_type"] != "idle":
         if active_shot_info is not None:
             result["shooter_id"] = active_shot_info["shooter_id"]
@@ -724,7 +738,13 @@ while True:
         result["shot_zone"] = "idle"
         result["shot_spot"] = "idle"
 
-# === 顯示 5 大方位分界線、KID/ADULT 身分與 Level 1/2 的 2D 小地圖 ===
+    # 偵測結束 (Falling Edge) 卻沒有真正的投籃結果（例如傳球被判成 idle / others）：
+    # 清掉出手者，避免小地圖一直停在 SHOOTING
+    if not is_detecting and active_shot_info is not None:
+        print("[SHOT] 偵測結束但沒有投籃結果，清除 SHOOTING 標示")
+        active_shot_info = None
+
+# === 升級版：顯示 5 大方位分界線、KID/ADULT 身分與 Level 1/2 的 2D 小地圖 ===
     vis_frame = frame.copy()
     # 稍微加寬小地圖畫布 (420x380)，讓球員旁邊的文字不會超出邊界
     minimap = np.zeros((380, 420, 3), dtype=np.uint8)
@@ -858,7 +878,7 @@ while True:
         cv2.putText(minimap, res_sub, (85, margin_y + map_size + 32),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.52, res_color, 2)
 
-    cv2.imshow("Tracking Verification", cv2.resize(vis_frame, (960, 540)))
+    cv2.imshow("Tracking Verification", vis_frame)
     cv2.imshow("2D Court Minimap", minimap)
     cv2.waitKey(1)
     
@@ -927,3 +947,12 @@ print(img_counter//(time.time()-start))
 
 if MODE != 0:
     cam.release()
+
+#----------------------------------------
+# update notes
+# 把court calib 和 main 串在一起
+# 修改傳球會誤判成投籃的問題(但還沒完全解決)
+# todo:
+# 把內部改成3個點
+# 小朋友投籃偵測的點都一樣
+#----------------------------------------
