@@ -1,10 +1,20 @@
 from multiprocessing.pool import TERMINATE
-from court_calib import CourtCalibrator
+from court_calib import CourtCalibrator, select_source_ui, pick_video_file
+
+# ---------------------------------------------------------------
+# 透過UI選擇影像來源
+# 修正球場左右側問題(可選擇從底線的視角或是從中場看的視角為基準)
+# ---------------------------------------------------------------
+_SELECTION = select_source_ui(default_mode=2, allow_ndi=True)
+if _SELECTION is None:
+    print("[UI] Cancelled. Exit.")
+    raise SystemExit
 
 import supervision as sv
 print("Supervision 版本：", sv.__version__)
 print("Supervision 路徑：", sv.__file__)
 import cv2
+import os
 import time
 import json
 import socket
@@ -17,7 +27,12 @@ from ScoreDetectionModule import ScoreDetectionModule, SOCK_IMG_SIZE
 
 TERMINATE_BACKEND = False
 CHANGE_MODE = False
-MODE = 2
+
+# 由啟動 UI 決定：0 = NDI, 1 = 即時攝影機/GoPro, 2 = 影片檔
+MODE = _SELECTION["mode"]
+VIDEO_PATH = _SELECTION["video_path"]
+CAMERA_INDEX = _SELECTION["camera_index"]
+print(f"[UI] MODE={MODE} | VIDEO_PATH={VIDEO_PATH} | CAMERA_INDEX={CAMERA_INDEX}")
 
 # connect to NDI and initialize model
 startConnect()
@@ -26,7 +41,7 @@ if MODE == 0:
     ret, frame, timecode, rate = refreshFrame()
 
 elif MODE == 1:
-     cam = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+     cam = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
 
      # Request higher camera input resolution and FPS
      cam.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -66,7 +81,7 @@ elif MODE == 1:
 
 else:
    # cam = cv2.VideoCapture(r"E:\T1\T1228\Eating\2023-02-28_18_39_35.071.mp4")#can change
-    cam = cv2.VideoCapture(r"C:\Users\evely\lepord_basketball\MS_2022_高鼎揚\demo\test_video\IMG_7596.MOV")
+    cam = cv2.VideoCapture(VIDEO_PATH)
     rate = int(cam.get(cv2.CAP_PROP_FPS))
       # CHECK SAVED VIDEO RESOLUTION
     ret_check, frame_check = cam.read()
@@ -86,14 +101,15 @@ print("fps:", rate)
 # CALIBRATION
 # Use only SRC directly.
 # These points must match the frame size/view that ScoreDetectionModule uses.
-# Order: BL, BR, TR, TL
+# Order: BL, BR, TR, TL  (左右 = 站在中線面向籃框看過去的左右)
 # ---------------------------------------------------------------
 
+# 左右改成「站在中線面向籃框看過去」之後，BL/BR 與 TR/TL 的順序要左右對調：
 SRC = [
-    [1506.0, 727.0],
-    [1000.0, 691.0],
-    [514.0, 741.0],
-    [1101.0, 808.0],
+    [689.0, 656.0],
+    [1215.0, 656.0],
+    [1360.0, 751.0],
+    [540.0, 750.0],
 ]
 
 calib = CourtCalibrator(SRC)
@@ -158,11 +174,7 @@ def smooth_court_position(track_id, raw_x, raw_y):
     return float(smooth_pos[0]), float(smooth_pos[1])
 
 # ===============================================================
-# 【新增】1. 球衣顏色身分判定 (預設：紅色 = kid 小朋友 / 白色 = adult 球員)
-# ===============================================================
-# 若未來更換球衣顏色，只需修改這裡的 HSV (Hue: 0~180, Sat: 0~255, Val: 0~255) 範圍：
-# ===============================================================
-# 【升級】免調色！自動深淺球衣身分判定 (大人 = 黑/深藍等深色，小孩 = 任何較淺色)
+# 深淺球衣身分判定 (大人 = 黑/深藍等深色，小孩 = 任何較淺色)
 # ===============================================================
 player_role_history = {}
 player_darkness_Now = {}  # 紀錄當下場上每個人的上衣「感知亮度分數」
@@ -333,7 +345,7 @@ COURT_20_SPOTS = build_20_court_spots(calib)
 
 def get_court_zone(x01, y01, calib, role="adult"):
     """
-    計算球員座標 (x01, y01) 距離該身分 (kid 或 adult) 10 個固定點中的哪一個點最近！
+    計算球員座標 (x01, y01) 距離該身分 (kid 或 adult) 10 個固定點中的哪一個點最近
     回傳: (level_str, spot_str)
     """
     c = calib.cfg
@@ -373,10 +385,11 @@ def apply_person_lock_to_result(result_dict, calibrator, frame=None):
             cx, cy = calibrator.map_pixel_to_topdown(foot_x, foot_y, clamp=False)
             
             # 【雙重過濾機制】
-            # 1. 空間座標過濾：因為鏡頭變形，左側邊線實際上偏移到了 cx ≒ 0.12 左右
+            # 1. 空間座標過濾：因為鏡頭變形，靠近鏡頭的那條邊線實際上偏移到了 cx ≒ 0.88 左右
+            #    (左右改成「從中線看」之後 x 方向反過來：原本 0.10~1.05 -> 現在 -0.05~0.90)
             # 2. 像素座標過濾：隔壁球場的人都在畫面左半邊 (foot_x < 500) 且偏上方 (foot_y < 500)
             
-            in_logical_court = (0.10 <= cx <= 1.05) and (-0.05 <= cy <= 1.05)
+            in_logical_court = (-0.05 <= cx <= 0.90) and (-0.05 <= cy <= 1.05)
             in_other_court = (foot_x < 500) and (foot_y < 500)  # 針對隔壁場特調的遮罩
 
             if in_logical_court and not in_other_court:
@@ -566,8 +579,7 @@ while True:
 
         if MODE == 2 and not ret:
             # cam = cv2.VideoCapture("poster.mp4")
-            cam = cv2.VideoCapture(
-                r"C:\Users\evely\lepord_basketball\MS_2022_高鼎揚\demo\test_video\IMG_7596.MOV")
+            cam = cv2.VideoCapture(VIDEO_PATH)  # 影片播完就重新播放
             ret, frame = cam.read()
 
             if rate != int(cam.get(cv2.CAP_PROP_FPS)):
@@ -582,7 +594,7 @@ while True:
                 cam.release()
                 time.sleep(0.5)
 
-                cam = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+                cam = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
 
                 cam.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
                 cam.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
@@ -676,7 +688,7 @@ while True:
     was_detecting_shot = is_detecting
 
     # ===============================================================
-    # 2. 當投籃結果出爐時 (shot_type != "idle")，把出手快照與身分綁進 result！
+    # 2. 當投籃結果出爐時 (shot_type != "idle")，把出手快照與身分綁進 result
     # ===============================================================
     if result["shot_type"] != "idle":
         if active_shot_info is not None:
@@ -712,10 +724,11 @@ while True:
         result["shot_zone"] = "idle"
         result["shot_spot"] = "idle"
 
-# === 升級版：顯示 5 大方位分界線、KID/ADULT 身分與 Level 1/2 的 2D 小地圖 ===
+# === 顯示 5 大方位分界線、KID/ADULT 身分與 Level 1/2 的 2D 小地圖 ===
     vis_frame = frame.copy()
     # 稍微加寬小地圖畫布 (420x380)，讓球員旁邊的文字不會超出邊界
     minimap = np.zeros((380, 420, 3), dtype=np.uint8)
+    # 小地圖視角：底線在上、中線在下 = 站在中線面向籃框看過去（左手邊=左、右手邊=右）
     
     margin_x = 70
     margin_y = 40
@@ -729,7 +742,7 @@ while True:
     hoop_x01 = 0.5
     hoop_y01 = c["basket_from_baseline"] / L
     hoop_mx = int(hoop_x01 * map_size) + margin_x
-    hoop_my = int((1.0 - hoop_y01) * map_size) + margin_y
+    hoop_my = int(hoop_y01 * map_size) + margin_y
 
     # 2. 【更新】在小地圖上畫出固定的 20 個投籃點位 (Kids 10點 = 粉紫圈 / Adults 10點 = 暗青圈)
     for r_key, s_list in COURT_20_SPOTS.items():
@@ -737,25 +750,25 @@ while True:
         for s in s_list:
             sx01, sy01 = s["pos_01"]
             smx = int(sx01 * map_size) + margin_x
-            smy = int((1.0 - sy01) * map_size) + margin_y
+            smy = int(sy01 * map_size) + margin_y
             # 畫出空心小圓點代表場上的 20 個定點膠帶位置
             cv2.circle(minimap, (smx, smy), 4, dot_color, 1)
 
     # 在小地圖邊緣標示 5 個方位名稱
-    cv2.putText(minimap, "L-Corner", (margin_x - 62, margin_y + map_size - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 150, 150), 1)
-    cv2.putText(minimap, "L-45", (margin_x - 40, margin_y + 90), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1)
-    cv2.putText(minimap, "Center", (hoop_mx - 22, margin_y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (150, 150, 150), 1)
-    cv2.putText(minimap, "R-45", (margin_x + map_size + 6, margin_y + 90), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1)
-    cv2.putText(minimap, "R-Corner", (margin_x + map_size + 5, margin_y + map_size - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 150, 150), 1)
+    cv2.putText(minimap, "L-Corner", (margin_x - 62, margin_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 150, 150), 1)
+    cv2.putText(minimap, "L-45", (margin_x - 40, margin_y + map_size - 90), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1)
+    cv2.putText(minimap, "Center", (hoop_mx - 22, margin_y + map_size + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (150, 150, 150), 1)
+    cv2.putText(minimap, "R-45", (margin_x + map_size + 6, margin_y + map_size - 90), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1)
+    cv2.putText(minimap, "R-Corner", (margin_x + map_size + 5, margin_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (150, 150, 150), 1)
     # 3. 畫出禁區外框與 HOOP
     px0_01 = ((W - c["paint_w"]) / 2.0) / W
     px1_01 = px0_01 + (c["paint_w"] / W)
     py_top_01 = c["paint_l"] / L
 
     p_tl_x = int(px0_01 * map_size) + margin_x
-    p_tl_y = int((1.0 - py_top_01) * map_size) + margin_y
+    p_tl_y = margin_y
     p_br_x = int(px1_01 * map_size) + margin_x
-    p_br_y = margin_y + map_size
+    p_br_y = int(py_top_01 * map_size) + margin_y
     cv2.rectangle(minimap, (p_tl_x, p_tl_y), (p_br_x, p_br_y), (50, 160, 50), 1)
 
     cv2.circle(minimap, (hoop_mx, hoop_my), 7, (0, 100, 255), -1)
@@ -787,7 +800,7 @@ while True:
         # 第一行：ID:1(KID)
         # 第二行：L-45 / L1
         map_x = int(px * map_size) + margin_x
-        map_y = int((1.0 - py) * map_size) + margin_y
+        map_y = int(py * map_size) + margin_y
         cv2.circle(minimap, (map_x, map_y), 7, color, -1)
         cv2.putText(minimap, f"ID:{t_id}({role_str})", (map_x + 9, map_y - 2),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
@@ -798,7 +811,7 @@ while True:
     if active_shot_info is not None:
         spx, spy = active_shot_info["shot_pos"]
         smx = int(spx * map_size) + margin_x
-        smy = int((1.0 - spy) * map_size) + margin_y
+        smy = int(spy * map_size) + margin_y
         s_role = active_shot_info.get("shooter_role", "adult").upper()
         s_lvl = "L1" if active_shot_info.get("shot_zone") == "level_1" else "L2"
         s_spot = SPOT_SHORT_LABEL.get(active_shot_info.get("shot_spot"), "Center")
@@ -813,7 +826,7 @@ while True:
         shot_display_timer -= 1
         spx, spy = last_completed_shot["pos"]
         smx = int(spx * map_size) + margin_x
-        smy = int((1.0 - spy) * map_size) + margin_y
+        smy = int(spy * map_size) + margin_y
 
         c_role = last_completed_shot.get("role", "adult").upper()
         # 解析剛剛存的 zone 資訊
@@ -872,16 +885,27 @@ while True:
 
     # change mode triggered
     if CHANGE_MODE:
+        # 切換前先釋放舊的來源
+        if "cam" in globals() and cam is not None:
+            cam.release()
+
         if MODE == 1:
-            cam = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+            cam = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
             ret, frame = cam.read()
             if rate != 30:
                 rate = 30
                 # scoreDetectionMod = ScoreDetectionModule(rate-5)
 
         elif MODE == 2:
-            cam = cv2.VideoCapture(
-               r"C:\Users\evely\lepord_basketball\MS_2022_高鼎揚\demo\test_video\IMG_7596.MOV")
+            # 按 c 切到影片模式時，如果還沒選過影片，就跳出檔案選擇視窗
+            if VIDEO_PATH is None or not os.path.isfile(VIDEO_PATH):
+                VIDEO_PATH = pick_video_file()
+            if VIDEO_PATH is None:
+                print("[UI] 沒有選擇影片，改回 NDI 模式 (Mode 0).")
+                MODE = 0
+                CHANGE_MODE = False
+                continue
+            cam = cv2.VideoCapture(VIDEO_PATH)
             ret, frame = cam.read()
 
             if rate != int(cam.get(cv2.CAP_PROP_FPS)):
