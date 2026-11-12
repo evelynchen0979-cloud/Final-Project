@@ -497,10 +497,10 @@ def pick_video_file(initial_dir=None, allow_images=False):
     return os.path.normpath(path) if path else None
 
 
-def select_source_ui(default_mode=2, allow_ndi=True, allow_images=False):
+def select_source_ui(default_mode=2, allow_ndi=True, allow_images=False, show_recalibrate=True):
     """
     程式啟動時跳出的選單，回傳：
-        {"mode": 0|1|2, "video_path": str|None, "camera_index": int}
+        {"mode": 0|1|2, "video_path": str|None, "camera_index": int, "recalibrate": bool}
     mode 0 = NDI 串流, 1 = 即時攝影機/GoPro, 2 = 上傳影片檔
     使用者取消則回傳 None。上次的選擇會記在 last_source.json。
     """
@@ -520,6 +520,7 @@ def select_source_ui(default_mode=2, allow_ndi=True, allow_images=False):
     mode_var = tk.IntVar(value=mode0)
     cam_var = tk.StringVar(value=str(last.get("camera_index", 0)))
     path_var = tk.StringVar(value=last.get("video_path") or "")
+    recal_var = tk.BooleanVar(value=bool(last.get("recalibrate", True)))
     result = {"value": None}
 
     body = tk.Frame(root, padx=20, pady=14)
@@ -548,6 +549,10 @@ def select_source_ui(default_mode=2, allow_ndi=True, allow_images=False):
     entry.pack(side="left", padx=(0, 6))
     browse_btn = tk.Button(r3, text="瀏覽…", width=8, command=lambda: browse())
     browse_btn.pack(side="left")
+
+    if show_recalibrate:
+        tk.Checkbutton(body, text="啟動後先校正球場（點禁區四個角，自動更新 SRC）",
+                       variable=recal_var).pack(anchor="w", pady=(12, 0))
 
     def refresh():
         m = mode_var.get()
@@ -581,9 +586,11 @@ def select_source_ui(default_mode=2, allow_ndi=True, allow_images=False):
             if not vp or not os.path.isfile(vp):
                 messagebox.showwarning("提示", "請先按「瀏覽…」選擇一個影片檔", parent=root)
                 return
-        result["value"] = {"mode": m, "video_path": vp or None, "camera_index": cam_idx}
+        recal = bool(recal_var.get()) if show_recalibrate else True
+        result["value"] = {"mode": m, "video_path": vp or None, "camera_index": cam_idx,
+                           "recalibrate": recal}
         _save_last_source({"mode": m, "video_path": vp or path_var.get() or None,
-                           "camera_index": cam_idx})
+                           "camera_index": cam_idx, "recalibrate": recal})
         root.destroy()
 
     def cancel(event=None):
@@ -607,6 +614,114 @@ def select_source_ui(default_mode=2, allow_ndi=True, allow_images=False):
     return result["value"]
 
 
+# ======================================================================
+# 自動校正：在實際要處理的畫面上點 SRC，並存到 src_points.json
+# ======================================================================
+SRC_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src_points.json")
+
+
+def save_src(src, frame_shape=None):
+    data = {
+        "src": [[float(x), float(y)] for x, y in src],
+        "view_from": VIEW_FROM,
+        "frame_size": [int(frame_shape[1]), int(frame_shape[0])] if frame_shape is not None else None,
+        "saved_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    try:
+        with open(SRC_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        print(f"[CALIB] SRC saved to {SRC_FILE}")
+    except Exception as e:
+        print(f"[CALIB] Could not save SRC: {e}")
+
+
+def load_saved_src(frame_shape=None):
+    """讀取上次存的 SRC；左右定義或畫面大小不一致就回傳 None。"""
+    try:
+        with open(SRC_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return None
+
+    if d.get("view_from") != VIEW_FROM:
+        print("[CALIB] Saved SRC was made with a different VIEW_FROM, ignoring it.")
+        return None
+    if frame_shape is not None and d.get("frame_size"):
+        if list(d["frame_size"]) != [int(frame_shape[1]), int(frame_shape[0])]:
+            print(f"[CALIB] Saved SRC frame size {d['frame_size']} != current "
+                  f"{[int(frame_shape[1]), int(frame_shape[0])]}, ignoring it.")
+            return None
+    src = d.get("src")
+    if not src or len(src) != 4:
+        return None
+    return [[float(x), float(y)] for x, y in src]
+
+
+def calibrate_on_frame(frame):
+    """
+    讓使用者在 frame 上點禁區四個角，接著把球場線投回畫面讓你檢查：
+        ENTER = 接受 | R = 重點 | Q / ESC = 取消
+    回傳 SRC (4 個 [x, y])；取消則回傳 None。
+    """
+    while True:
+        pts = click_src_points(frame)
+        if pts is None:
+            return None
+
+        vis = CourtCalibrator(pts).draw_court_on_frame(frame)
+        cv2.putText(vis, "ENTER = accept | R = redo | Q / ESC = cancel",
+                    (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+        cv2.namedWindow("CALIB CHECK", cv2.WINDOW_NORMAL)
+        cv2.imshow("CALIB CHECK", vis)
+
+        while True:
+            key = cv2.waitKey(50) & 0xFF
+            if key in (13, 10):
+                cv2.destroyWindow("CALIB CHECK")
+                return pts
+            if key == ord("r"):
+                cv2.destroyWindow("CALIB CHECK")
+                break
+            if key == ord("q") or key == 27:
+                cv2.destroyWindow("CALIB CHECK")
+                return None
+
+
+def get_src_for_frame(frame, recalibrate=True):
+    """
+    main 呼叫這個函式取得 SRC：
+        recalibrate=True  -> 先在 frame 上點四個角並自動存檔 (預設)
+        recalibrate=False -> 直接用上次存的 SRC (沒有或不吻合時才重新點)
+    回傳 SRC，或 None (取消且沒有可用的舊 SRC)。
+    """
+    if frame is None:
+        src = load_saved_src(None)
+        if src is None:
+            print("[CALIB] No frame available and no saved SRC.")
+        return src
+
+    if not recalibrate:
+        src = load_saved_src(frame.shape)
+        if src is not None:
+            print("[CALIB] Using saved SRC:", src)
+            return src
+        print("[CALIB] No valid saved SRC, calibrating now...")
+
+    pts = calibrate_on_frame(frame)
+    if pts is None:
+        saved = load_saved_src(frame.shape)
+        if saved is not None:
+            print("[CALIB] Cancelled, using last saved SRC.")
+        return saved
+
+    save_src(pts, frame.shape)
+    print("SRC = [")
+    for p in pts:
+        print(f"    [{float(p[0])}, {float(p[1])}],")
+    print("]")
+    return pts
+
+
 # ============================ RUN DIRECTLY ============================
 if __name__ == "__main__":
 
@@ -617,7 +732,7 @@ if __name__ == "__main__":
     COURT_TYPE = "FIBA"
 
     # 跳出 UI 選擇輸入來源（校正只需要一張畫面，所以沒有 NDI 選項）
-    sel = select_source_ui(default_mode=2, allow_ndi=False, allow_images=True)
+    sel = select_source_ui(default_mode=2, allow_ndi=False, allow_images=True, show_recalibrate=False)
     if sel is None:
         print("Cancelled.")
         raise SystemExit
@@ -652,6 +767,7 @@ if __name__ == "__main__":
     print("]")
     print(f'COURT_TYPE = "{COURT_TYPE}"\n')
 
+    save_src(SRC, frame.shape)  # 同時更新 src_points.json，main 之後可以直接讀
     calib = CourtCalibrator(SRC, court=COURT_TYPE, debug=True)
 
     topdown = calib.warp_frame_topdown(frame)
