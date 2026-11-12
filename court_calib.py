@@ -1,4 +1,5 @@
 import cv2
+import json
 import numpy as np
 import os
 from datetime import datetime
@@ -22,27 +23,37 @@ COURT_PRESETS = {
 }
 
 
+# ----------------------------------------------------------------------
+# 左右方向的定義：
+#   "midcourt": 站在中線面向籃框/底線看過去，右手邊 = 右。
+#               x01 越大越靠右；俯視圖是「底線在上、中線在下」。
+#   "baseline": 站在底線後面（籃框背後）面向中線，右手邊 = 右（舊版）。
+# ----------------------------------------------------------------------
+VIEW_FROM = "midcourt"
+
+
 class CourtCalibrator:
     """
     Provide SRC points in PIXELS on the camera frame (the PAINT / 禁區 corners),
     in THIS ORDER:
-        BL = 底線(baseline)這一側的左角
-        BR = 底線這一側的右角
-        TR = 罰球線這一側的右角
-        TL = 罰球線這一側的左角
-    ("左/右" 以你在俯視圖裡面向球場中線的方向為準，
-     也就是 BL 在俯視圖左下、TR 在俯視圖右上。)
+        BL = 底線這一側的「左」角
+        BR = 底線這一側的「右」角
+        TR = 罰球線這一側的「右」角
+        TL = 罰球線這一側的「左」角
+    「左 / 右」依 VIEW_FROM 而定：
+        "midcourt" (預設)：站在中線面向籃框，你的左手邊 = 左、右手邊 = 右
+        "baseline"：站在底線後面面向中線，左手邊 = 左、右手邊 = 右
 
     Then call:
         x01, y01 = calib.map_pixel_to_topdown(cx, cy, clamp=False)
 
-    Output:
-        x01, y01 normalized over the WHOLE HALF COURT, in [0..1]
-        (0,0) = 半場底線左角, (1,1) = 半場中線右角
-        禁區四個點之外的地方是由 homography 外推出來的，離禁區越遠誤差越大。
+    Output (整個半場，正規化到 [0..1])：
+        x01：0 = 最左邊、1 = 最右邊（左右依 VIEW_FROM）
+        y01：0 = 底線、1 = 中線（與 VIEW_FROM 無關）
+    禁區四個點之外的地方是由 homography 外推出來的，離禁區越遠誤差越大。
     """
 
-    def __init__(self, src_pts, court="FIBA", px_per_m=60, debug=False):
+    def __init__(self, src_pts, court="FIBA", px_per_m=60, debug=False, view_from=None):
         if src_pts is None or len(src_pts) != 4:
             raise ValueError("src_pts must be 4 points: [BL, BR, TR, TL]")
 
@@ -50,6 +61,13 @@ class CourtCalibrator:
         self.cfg = cfg
         self.ppm = float(px_per_m)
         self.debug = bool(debug)
+
+        view_from = VIEW_FROM if view_from is None else view_from
+        if view_from not in ("midcourt", "baseline"):
+            raise ValueError('view_from must be "midcourt" or "baseline"')
+        self.view_from = view_from
+        # midcourt：俯視圖底線在上（畫布 Y = 離底線距離）；baseline：底線在下
+        self.baseline_on_top = (view_from == "midcourt")
 
         self.src = np.array(src_pts, dtype=np.float32)
 
@@ -83,7 +101,15 @@ class CourtCalibrator:
             print("[CALIB] H =\n", self.H_mat)
 
     def _m2px(self, xm, ym):
+        """xm：從左邊算起的公尺數（左右依 view_from）；ym：離底線的公尺數。"""
+        if self.baseline_on_top:
+            return [xm * self.ppm, ym * self.ppm]
         return [xm * self.ppm, self.canvas_h - ym * self.ppm]
+
+    def _canvas_to_norm(self, X, Y):
+        x01 = X / self.canvas_w
+        y01 = (Y / self.canvas_h) if self.baseline_on_top else 1.0 - (Y / self.canvas_h)
+        return x01, y01
 
     # ------------------------------------------------------------------
     def _warp_point(self, x, y):
@@ -94,13 +120,14 @@ class CourtCalibrator:
     def map_pixel_to_meters(self, x, y):
         """回傳 (x_m, y_m)：離底線左角的橫向 / 縱向距離（公尺）。"""
         X, Y = self._warp_point(x, y)
+        if self.baseline_on_top:
+            return X / self.ppm, Y / self.ppm
         return X / self.ppm, (self.canvas_h - Y) / self.ppm
 
     def map_pixel_to_topdown(self, x, y, clamp=True):
         X, Y = self._warp_point(x, y)
 
-        x01 = X / self.canvas_w
-        y01 = 1.0 - (Y / self.canvas_h)
+        x01, y01 = self._canvas_to_norm(X, Y)
 
         if clamp:
             x01 = float(np.clip(x01, 0.0, 1.0))
@@ -109,8 +136,7 @@ class CourtCalibrator:
 
     def map_pixel_to_topdown_debug(self, x, y, clamp=True, tag=""):
         X, Y = self._warp_point(x, y)
-        x01 = X / self.canvas_w
-        y01 = 1.0 - (Y / self.canvas_h)
+        x01, y01 = self._canvas_to_norm(X, Y)
 
         if clamp:
             x01c = float(np.clip(x01, 0.0, 1.0))
@@ -277,6 +303,7 @@ def click_src_points(frame):
         2. BR = 底線側右角
         3. TR = 罰球線側右角
         4. TL = 罰球線側左角
+    左 / 右依 VIEW_FROM：預設是「站在中線面向籃框看過去」的左右。
 
     Press R to reset.  Press Q or ESC to quit.
     Returns list of 4 [x,y] or None.
@@ -292,6 +319,10 @@ def click_src_points(frame):
     cv2.setMouseCallback("CALIB", on_mouse)
 
     labels = ["BL (baseline-L)", "BR (baseline-R)", "TR (FT line-R)", "TL (FT line-L)"]
+    if VIEW_FROM == "midcourt":
+        view_txt = "L/R = as seen from MIDCOURT, facing the basket"
+    else:
+        view_txt = "L/R = as seen from BEHIND the baseline, facing midcourt"
 
     while True:
         vis = frame.copy()
@@ -309,6 +340,8 @@ def click_src_points(frame):
                     (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
         cv2.putText(vis, "R = reset | Q / ESC = quit",
                     (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+        cv2.putText(vis, view_txt,
+                    (20, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
 
         cv2.imshow("CALIB", vis)
         key = cv2.waitKey(16) & 0xFF
@@ -414,28 +447,191 @@ def read_frame_from_image_or_video(video_path):
     return frame
 
 
+# ======================================================================
+# 啟動 UI：選擇輸入來源 (NDI / 攝影機 / 影片檔)
+# ======================================================================
+_LAST_SOURCE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_source.json")
+
+VIDEO_TYPES = "*.mp4 *.MP4 *.mov *.MOV *.avi *.AVI *.mkv *.MKV *.m4v *.wmv"
+IMAGE_TYPES = "*.jpg *.JPG *.jpeg *.png *.PNG *.bmp"
+
+
+def _load_last_source():
+    try:
+        with open(_LAST_SOURCE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_last_source(d):
+    try:
+        with open(_LAST_SOURCE_FILE, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[UI] Could not save last_source.json: {e}")
+
+
+def _file_types(allow_images=False):
+    types = [("影片檔", VIDEO_TYPES)]
+    if allow_images:
+        types = [("影片 / 圖片", VIDEO_TYPES + " " + IMAGE_TYPES)] + types
+    return types + [("所有檔案", "*.*")]
+
+
+def pick_video_file(initial_dir=None, allow_images=False):
+    """跳出檔案總管視窗讓使用者選影片，回傳路徑；取消則回傳 None。"""
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    if not initial_dir or not os.path.isdir(initial_dir):
+        initial_dir = os.path.expanduser("~")
+    path = filedialog.askopenfilename(
+        parent=root, title="選擇影片檔", initialdir=initial_dir,
+        filetypes=_file_types(allow_images)
+    )
+    root.destroy()
+    return os.path.normpath(path) if path else None
+
+
+def select_source_ui(default_mode=2, allow_ndi=True, allow_images=False):
+    """
+    程式啟動時跳出的選單，回傳：
+        {"mode": 0|1|2, "video_path": str|None, "camera_index": int}
+    mode 0 = NDI 串流, 1 = 即時攝影機/GoPro, 2 = 上傳影片檔
+    使用者取消則回傳 None。上次的選擇會記在 last_source.json。
+    """
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
+    last = _load_last_source()
+    mode0 = last.get("mode", default_mode)
+    if mode0 == 0 and not allow_ndi:
+        mode0 = 2
+
+    root = tk.Tk()
+    root.title("選擇輸入來源")
+    root.resizable(False, False)
+    root.option_add("*Font", ("Microsoft JhengHei UI", 11))
+
+    mode_var = tk.IntVar(value=mode0)
+    cam_var = tk.StringVar(value=str(last.get("camera_index", 0)))
+    path_var = tk.StringVar(value=last.get("video_path") or "")
+    result = {"value": None}
+
+    body = tk.Frame(root, padx=20, pady=14)
+    body.pack(fill="both")
+    tk.Label(body, text="請選擇要使用的輸入模式",
+             font=("Microsoft JhengHei UI", 13, "bold")).pack(anchor="w", pady=(0, 8))
+
+    if allow_ndi:
+        tk.Radiobutton(body, text="Mode 0　NDI 串流", variable=mode_var, value=0,
+                       command=lambda: refresh()).pack(anchor="w", pady=4)
+
+    r1 = tk.Frame(body)
+    r1.pack(fill="x", pady=4)
+    tk.Radiobutton(r1, text="Mode 1　即時攝影機 / GoPro　編號：", variable=mode_var, value=1,
+                   command=lambda: refresh()).pack(side="left")
+    spin = tk.Spinbox(r1, from_=0, to=9, width=3, textvariable=cam_var)
+    spin.pack(side="left")
+
+    r2 = tk.Frame(body)
+    r2.pack(fill="x", pady=4)
+    tk.Radiobutton(r2, text="Mode 2　上傳影片檔", variable=mode_var, value=2,
+                   command=lambda: refresh()).pack(anchor="w")
+    r3 = tk.Frame(body)
+    r3.pack(fill="x", padx=(24, 0))
+    entry = tk.Entry(r3, textvariable=path_var, width=48, state="readonly")
+    entry.pack(side="left", padx=(0, 6))
+    browse_btn = tk.Button(r3, text="瀏覽…", width=8, command=lambda: browse())
+    browse_btn.pack(side="left")
+
+    def refresh():
+        m = mode_var.get()
+        spin.config(state="normal" if m == 1 else "disabled")
+        browse_btn.config(state="normal" if m == 2 else "disabled")
+        entry.config(state="readonly")
+
+    def browse():
+        init = os.path.dirname(path_var.get()) if path_var.get() else None
+        if not init or not os.path.isdir(init):
+            init = os.path.expanduser("~")
+        p = filedialog.askopenfilename(parent=root, title="選擇影片檔", initialdir=init,
+                                       filetypes=_file_types(allow_images))
+        if p:
+            path_var.set(os.path.normpath(p))
+            mode_var.set(2)
+            refresh()
+
+    def confirm(event=None):
+        m = mode_var.get()
+        cam_idx = 0
+        vp = None
+        if m == 1:
+            try:
+                cam_idx = int(cam_var.get())
+            except ValueError:
+                messagebox.showwarning("提示", "攝影機編號必須是整數", parent=root)
+                return
+        elif m == 2:
+            vp = path_var.get()
+            if not vp or not os.path.isfile(vp):
+                messagebox.showwarning("提示", "請先按「瀏覽…」選擇一個影片檔", parent=root)
+                return
+        result["value"] = {"mode": m, "video_path": vp or None, "camera_index": cam_idx}
+        _save_last_source({"mode": m, "video_path": vp or path_var.get() or None,
+                           "camera_index": cam_idx})
+        root.destroy()
+
+    def cancel(event=None):
+        root.destroy()
+
+    btns = tk.Frame(root, padx=20, pady=(0))
+    btns.pack(fill="x", pady=(0, 14))
+    tk.Button(btns, text="開始", width=10, command=confirm).pack(side="right")
+    tk.Button(btns, text="取消", width=10, command=cancel).pack(side="right", padx=8)
+
+    root.bind("<Return>", confirm)
+    root.bind("<Escape>", cancel)
+    root.protocol("WM_DELETE_WINDOW", cancel)
+
+    refresh()
+    root.update_idletasks()
+    w, h = root.winfo_reqwidth(), root.winfo_reqheight()
+    root.geometry(f"+{(root.winfo_screenwidth() - w) // 2}+{(root.winfo_screenheight() - h) // 3}")
+    root.attributes("-topmost", True)
+    root.mainloop()
+    return result["value"]
+
+
 # ============================ RUN DIRECTLY ============================
 if __name__ == "__main__":
 
-    USE_LIVE_CAMERA = False
-    LIVE_CAMERA_INDEX = 0
-
-    VIDEO_PATH = r"" #填寫路徑
+    # 影片 / 圖片的 GoPro 4:3 原圖要裁成 1920x1080 時設 True
     RESIZE_TO_1920x1080 = True
 
     # 球場規格："FIBA" / "NBA" / "CUSTOM"（CUSTOM 請改 COURT_PRESETS 內的數值）
     COURT_TYPE = "FIBA"
 
-    if USE_LIVE_CAMERA:
+    # 跳出 UI 選擇輸入來源（校正只需要一張畫面，所以沒有 NDI 選項）
+    sel = select_source_ui(default_mode=2, allow_ndi=False, allow_images=True)
+    if sel is None:
+        print("Cancelled.")
+        raise SystemExit
+
+    if sel["mode"] == 1:
         frame = capture_frame_from_live_camera(
-            camera_index=LIVE_CAMERA_INDEX,
+            camera_index=sel["camera_index"],
             width=1920,
             height=1080,
             fps=30,
             warmup_frames=10
         )
     else:
-        frame = read_frame_from_image_or_video(VIDEO_PATH)
+        frame = read_frame_from_image_or_video(sel["video_path"])
 
     if frame is None:
         raise RuntimeError("Could not read or capture a frame. Check camera index / image path.")
@@ -468,7 +664,7 @@ if __name__ == "__main__":
     cv2.namedWindow("FRAME OVERLAY", cv2.WINDOW_NORMAL)
     cv2.imshow("FRAME OVERLAY", frame_vis)
 
-    print("Showing TOPDOWN DEBUG window (whole half court).")
+    print(f"Showing TOPDOWN DEBUG window (whole half court, VIEW_FROM={calib.view_from}).")
     print("線條顏色：青=邊線/底線，洋紅=半場線/中圈，紅=禁區/罰球圈，綠=三分線，橘=籃框")
     print("FRAME OVERLAY 視窗會把這些線投回原始畫面，應該要和真實球場線重合。")
     print("Press any key to close.")
