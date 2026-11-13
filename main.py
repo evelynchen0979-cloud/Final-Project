@@ -2,7 +2,7 @@ from multiprocessing.pool import TERMINATE
 from court_calib import CourtCalibrator, select_source_ui, pick_video_file, get_src_for_frame
 
 # ---------------------------------------------------------------
-# 程式一啟動就先跳出 UI，選擇輸入來源 
+# 程式一啟動就先跳出 UI，選擇輸入來源 (在載入模型之前，所以會很快出現)
 # ---------------------------------------------------------------
 _SELECTION = select_source_ui(default_mode=2, allow_ndi=True)
 if _SELECTION is None:
@@ -116,6 +116,9 @@ print("[CALIB] CourtCalibrator initialized.")
 scoreDetectionMod = ScoreDetectionModule(rate-5, calib=calib)
 
 # 視窗改成可以用滑鼠拖曳調整大小 (WINDOW_NORMAL)，畫面會跟著縮放
+# "draw" 是 ScoreDetectionModule 內 imshow 的視窗；先在這裡建立，就算模組檔案沒更新也能調整大小
+cv2.namedWindow("draw", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+cv2.resizeWindow("draw", 960, 540)
 cv2.namedWindow("Tracking Verification", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
 cv2.resizeWindow("Tracking Verification", 960, 540)
 cv2.namedWindow("2D Court Minimap", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
@@ -289,8 +292,9 @@ SPOT_SHORT_LABEL = {
 
 def build_20_court_spots(calib):
     """
-    建立場上固定的 20 個投籃點座標 (單位：公尺與 0~1 正規化座標)
-    回傳結構: {"kid": [10個點...], "adult": [10個點...]}
+    建立場上固定的 18 個投籃點座標 (單位：公尺與 0~1 正規化座標)
+    回傳結構: {"kid": [8個點...], "adult": [10個點...]}
+    小朋友 L1 (籃下) 只有 3 個點：左底、中間、右底 (沒有兩個 45 度角)
     """
     c = calib.cfg
     W, L = c["court_w"], c["court_l"]
@@ -319,9 +323,14 @@ def build_20_court_spots(calib):
 
     spots_db = {"kid": [], "adult": []}
 
+    # 不使用的點位：小朋友 L1 (籃下) 刪除左右 45 度角，只留 左底 / 中間 / 右底
+    skip_spots = {("kid", "level_1"): {"left_wing", "right_wing"}}
+
     for role, levels_dict in radii_config.items():
         for level_name, r_m in levels_dict.items():
             for spot_name, deg in angles_deg:
+                if spot_name in skip_spots.get((role, level_name), ()):
+                    continue
                 rad = np.radians(deg)
                 x_m = hoop_x + r_m * np.sin(rad)
                 y_m = hoop_y + r_m * np.cos(rad)
@@ -346,7 +355,7 @@ def build_20_court_spots(calib):
 
     return spots_db
 
-# 初始化建立 20 個固定點位資料庫
+# 初始化建立 18 個固定點位資料庫 (變數名稱沿用 COURT_20_SPOTS)
 COURT_20_SPOTS = build_20_court_spots(calib)
 
 
@@ -948,11 +957,7 @@ print(img_counter//(time.time()-start))
 if MODE != 0:
     cam.release()
 
-#----------------------------------------
-# update notes
-# 把court calib 和 main 串在一起
-# 修改傳球會誤判成投籃的問題(但還沒完全解決)
-# todo:
-# 把內部改成3個點
-# 小朋友投籃偵測的點都一樣
-#----------------------------------------
+#-------------
+# note
+# L1改為3個點
+#-------------
