@@ -1,3 +1,7 @@
+#----------------------------------------
+# update notes
+# 出手位置不再用「最後持球那一幀」的位置，改成取這個人在觸發前 15 幀（約 0.5 秒）的位置。
+#----------------------------------------
 from multiprocessing.pool import TERMINATE
 from court_calib import CourtCalibrator, select_source_ui, pick_video_file, get_src_for_frame
 
@@ -281,6 +285,30 @@ was_detecting_shot = False
 
 history_buffer = deque(maxlen=90)
 ball_owners = deque(maxlen=90)
+
+# ---- 出手者 / 出手位置的回溯設定 ----
+SHOT_POS_LOOKBACK = 15       # 出手位置 = 觸發前這麼多幀的位置 (約 0.5 秒，小朋友近距離投籃可再調小)
+OWNER_MAX_AGE = 45           # 最後持球紀錄離觸發超過這麼多幀 (約 1.5 秒)，視為球被遮擋太久
+FALLBACK_POS_LOOKBACK = 25   # 完全沒有持球紀錄時，改用主球員並倒轉這麼多幀
+
+
+def get_player_pos_at(pid, target_frame):
+    """
+    取得 pid 在 target_frame 當時的 (位置, 身分, 實際取到的幀)。
+    優先取 <= target_frame 的最近一筆；歷史裡沒有那麼早的紀錄，就取最早出現的那一筆。
+    找不到這個人則回傳 (None, None, None)。
+    """
+    if pid is None:
+        return None, None, None
+    for snap in reversed(history_buffer):
+        if snap["frame"] <= target_frame and pid in snap["players"]:
+            p = snap["players"][pid]
+            return list(p["pos"]), p["role"], snap["frame"]
+    for snap in history_buffer:  # 由舊到新：取最早的一筆
+        if pid in snap["players"]:
+            p = snap["players"][pid]
+            return list(p["pos"]), p["role"], snap["frame"]
+    return None, None, None
 
 SPOT_SHORT_LABEL = {
     "left_corner": "L-Corner",   # 左底
@@ -667,29 +695,40 @@ while True:
         shooter_pos = None
         shooter_role = result.get("player_role", "adult")
 
-        # 尋找 15~90 幀前最後一個真正持球的人
+        # 出手者 (ID)：找 15~90 幀前最後一個真正持球的人
         valid_owners = [o for o in ball_owners if (img_counter - 90) <= o["frame"] <= (img_counter - 15)]
 
         if valid_owners:
             best_owner = valid_owners[-1]
             shooter_id = best_owner["id"]
-            shooter_pos = best_owner["pos"]
             shooter_role = best_owner["role"]
-            print(f"[SHOT TRIGGER] 🏀 持球紀錄鎖定 ID:{shooter_id} ({shooter_role}) | 回溯 {img_counter - best_owner['frame']} 幀!")
+            age = img_counter - best_owner["frame"]
+            age_sec = age / rate if rate else 0.0
+
+            # 出手位置：不用「最後持球那一幀」的位置 (球被擋住時那筆可能是好幾秒前)，
+            # 而是取這個人在「觸發前 SHOT_POS_LOOKBACK 幀」的位置
+            pos, role, used = get_player_pos_at(shooter_id, img_counter - SHOT_POS_LOOKBACK)
+            if pos is not None:
+                shooter_pos, shooter_role = pos, role
+                pos_src = f"歷史位置@F{used}"
+            else:
+                shooter_pos = best_owner["pos"]
+                pos_src = "最後持球位置(歷史中找不到此人)"
+
+            tag = "⚠️ 球被遮擋太久" if age > OWNER_MAX_AGE else "🏀"
+            print(f"[SHOT TRIGGER] {tag} 持球紀錄鎖定 ID:{shooter_id} ({shooter_role}) | "
+                  f"最後持球 {age} 幀前 (≈{age_sec:.1f}s) | 位置取自 {pos_src}")
         else:
-            # 備案：以當下鎖定的主球員為準，強制倒轉 25 幀 (約 0.8秒) 抓取位置與身分
+            # 備案：以當下鎖定的主球員為準，倒轉 FALLBACK_POS_LOOKBACK 幀抓取位置與身分
             shooter_id = locked_track_id
-            target_frame = img_counter - 25
-            for snap in reversed(history_buffer):
-                if snap["frame"] <= target_frame:
-                    if shooter_id in snap["players"]:
-                        shooter_pos = snap["players"][shooter_id]["pos"]
-                        shooter_role = snap["players"][shooter_id]["role"]
-                    break
-            
-            if shooter_pos is None:
-                shooter_pos = result.get("player_pos") or [0.5, 0.5]
-            print(f"[SHOT TRIGGER] ⚠️ 主球員備案 ID:{shooter_id} ({shooter_role}) | 倒轉 25 幀抓取位置!")
+            pos, role, used = get_player_pos_at(shooter_id, img_counter - FALLBACK_POS_LOOKBACK)
+            if pos is not None:
+                shooter_pos, shooter_role = pos, role
+            print(f"[SHOT TRIGGER] ⚠️ 主球員備案 ID:{shooter_id} ({shooter_role}) | "
+                  f"倒轉 {FALLBACK_POS_LOOKBACK} 幀抓取位置!")
+
+        if shooter_pos is None:
+            shooter_pos = result.get("player_pos") or [0.5, 0.5]
 
         zone, spot = get_court_zone(shooter_pos[0], shooter_pos[1], calib, role=shooter_role)
         active_shot_info = {
@@ -956,8 +995,3 @@ print(img_counter//(time.time()-start))
 
 if MODE != 0:
     cam.release()
-
-#-------------
-# note
-# L1改為3個點
-#-------------
