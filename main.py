@@ -3,7 +3,8 @@
 # 出手位置不再用「最後持球那一幀」的位置，改成取這個人在觸發前 15 幀（約 0.5 秒）的位置。
 #----------------------------------------
 from multiprocessing.pool import TERMINATE
-from court_calib import CourtCalibrator, select_source_ui, pick_video_file, get_src_for_frame
+from court_calib import (CourtCalibrator, select_source_ui, pick_video_file,
+                               get_src_for_frame, load_saved_src, capture_from_open_camera)
 
 # ---------------------------------------------------------------
 # 程式一啟動就先跳出 UI，選擇輸入來源 (在載入模型之前，所以會很快出現)
@@ -107,6 +108,19 @@ print("fps:", rate)
 # 啟動選單取消勾選「先校正球場」，就會直接使用上次存的 SRC。
 # ---------------------------------------------------------------
 _calib_frame = frame_check if MODE == 2 else frame
+
+if MODE == 1:
+    # 即時攝影機：先顯示相機畫面 (可以調整相機角度)，按 S 擷取當下畫面並進入校正。
+    # 如果啟動選單取消勾選「先校正球場」且已有可用的 SRC，就跳過這一步直接使用舊的 SRC。
+    _need_calib = _SELECTION.get("recalibrate", True) or \
+        load_saved_src(None if frame is None else frame.shape) is None
+    if _need_calib:
+        _captured = capture_from_open_camera(cam)
+        if _captured is None:
+            print("[CAM] Cancelled. Exit.")
+            cam.release()
+            raise SystemExit
+        _calib_frame = _captured
 
 SRC = get_src_for_frame(_calib_frame, recalibrate=_SELECTION.get("recalibrate", True))
 if SRC is None:
