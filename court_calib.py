@@ -435,6 +435,61 @@ def capture_frame_from_live_camera(
             return None
 
 
+def capture_from_open_camera(cam, window="LIVE CAMERA", save_dir="calibration_images"):
+    """
+    用「已經開好的」cv2.VideoCapture 顯示即時畫面，讓你調整相機角度：
+        S = 擷取當下畫面並回傳 (同時存到 calibration_images/)
+        Q / ESC = 取消，回傳 None
+    cam 不會被關閉，main 之後可以繼續使用同一個相機。
+    """
+    print("[CAM] Live preview: press S to capture the calibration frame, Q / ESC to quit.")
+    cv2.namedWindow(window, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+    cv2.resizeWindow(window, 960, 540)
+
+    while True:
+        ret, frame = cam.read()
+
+        if not ret or frame is None:
+            placeholder = np.zeros((540, 960, 3), dtype=np.uint8)
+            cv2.putText(placeholder, "Waiting for camera feed...", (20, 40),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+            cv2.putText(placeholder, "Press Q / ESC to quit", (20, 85),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (180, 180, 180), 2)
+            cv2.imshow(window, placeholder)
+            key = cv2.waitKey(100) & 0xFF
+            if key == ord("q") or key == 27:
+                cv2.destroyWindow(window)
+                return None
+            continue
+
+        vis = frame.copy()
+        cv2.putText(vis, "Live Calibration Camera", (20, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+        cv2.putText(vis, "Press S to capture & calibrate | Q / ESC to quit", (20, 85),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+        cv2.imshow(window, vis)
+
+        key = cv2.waitKey(1) & 0xFF
+
+        if key == ord("s") or key == ord("S"):
+            captured = frame.copy()
+            try:
+                os.makedirs(save_dir, exist_ok=True)
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                save_path = os.path.join(save_dir, f"live_court_calibration_{timestamp}.jpg")
+                cv2.imwrite(save_path, captured)
+                print(f"[CAM] Saved calibration frame: {save_path}")
+            except Exception as e:
+                print(f"[CAM] Could not save calibration frame: {e}")
+            cv2.destroyWindow(window)
+            return captured
+
+        elif key == ord("q") or key == 27:
+            print("[CAM] Cancelled.")
+            cv2.destroyWindow(window)
+            return None
+
+
 def read_frame_from_image_or_video(video_path):
     cap = cv2.VideoCapture(video_path)
     ret, frame = cap.read()
