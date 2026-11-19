@@ -5,7 +5,7 @@
 from multiprocessing.pool import TERMINATE
 from court_calib import (CourtCalibrator, select_source_ui, pick_video_file,
                                get_src_for_frame, load_saved_src, capture_from_open_camera)
-from highlight_clip import make_highlight_reel, save_events
+from highlight_clip import make_highlight_reel, save_events, FrameRecorder
 
 # ---------------------------------------------------------------
 # 程式一啟動就先跳出 UI，選擇輸入來源 (在載入模型之前，所以會很快出現)
@@ -199,11 +199,7 @@ def smooth_court_position(track_id, raw_x, raw_y):
     return float(smooth_pos[0]), float(smooth_pos[1])
 
 # ===============================================================
-# 【新增】1. 球衣顏色身分判定 (預設：紅色 = kid 小朋友 / 白色 = adult 球員)
-# ===============================================================
-# 若未來更換球衣顏色，只需修改這裡的 HSV (Hue: 0~180, Sat: 0~255, Val: 0~255) 範圍：
-# ===============================================================
-# 【升級】免調色！自動深淺球衣身分判定 (大人 = 黑/深藍等深色，小孩 = 任何較淺色)
+# 自動深淺球衣身分判定 (大人 = 黑/深藍等深色，小孩 = 任何較淺色)
 # ===============================================================
 player_role_history = {}
 player_darkness_Now = {}  # 紀錄當下場上每個人的上衣「感知亮度分數」
@@ -294,7 +290,7 @@ def classify_all_players_roles(frame_bgr, tracked_xyxy, tracked_ids):
 
 # === 升級版 V3：超穩定「持球快取」與「0.5秒飛行屏蔽」演算法 ===
 active_shot_info = None      
-highlight_events = []        # 影片模式下記錄的得分事件，分析結束後用來剪特輯
+highlight_events = []        # 記錄的得分事件，分析結束後用來剪特輯
 last_completed_shot = None   
 shot_display_timer = 0       
 was_detecting_shot = False   
@@ -308,7 +304,12 @@ OWNER_MAX_AGE = 45           # 最後持球紀錄離觸發超過這麼多幀 (�
 HIGHLIGHT_PRE_SEC = 2.5      # 精彩特輯：出手前幾秒
 HIGHLIGHT_POST_SEC = 2.5     # 精彩特輯：出手後幾秒
 HIGHLIGHT_DIR = "highlights" # 特輯與事件檔的輸出資料夾
+KEEP_RECORDING = True        # NDI / 攝影機模式的錄影檔，特輯剪完後是否保留 (保留才能之後換秒數重剪；很佔硬碟)
 FALLBACK_POS_LOOKBACK = 25   # 完全沒有持球紀錄時，改用主球員並倒轉這麼多幀
+
+# NDI / 攝影機模式沒有原始影片檔，分析時同時錄影 (背景執行緒)，結束後從錄影檔剪特輯
+recorder = FrameRecorder(os.path.join(HIGHLIGHT_DIR, f"recording_{time.strftime('%Y%m%d_%H%M%S')}.mp4"),
+                         fps=rate if rate else 30)
 
 
 def get_player_pos_at(pid, target_frame):
@@ -435,7 +436,7 @@ def apply_person_lock_to_result(result_dict, calibrator, frame=None):
     raw_boxes = result_dict["person_boxes"]
     
     # ===============================================================
-    # 【新增】過濾場外閒雜人等：只保留腳底在「球場範圍內」的人
+    # 過濾場外閒雜人等：只保留腳底在「球場範圍內」的人
     # ===============================================================
     filtered_boxes = []
     for b in raw_boxes:
@@ -677,8 +678,14 @@ while True:
             time.sleep(0.1)
             continue
 
-    # 影片模式：目前這一幀在影片中的編號 (0 起算)，用來記錄得分事件
-    cur_video_frame = int(cam.get(cv2.CAP_PROP_POS_FRAMES)) - 1 if MODE == 2 else None
+    # 目前這一幀的編號 (0 起算)，用來記錄得分事件：
+    #   影片模式 -> 原始影片中的幀編號；NDI / 攝影機 -> 錄影檔中的幀編號 (同時把這一幀錄下來)
+    if MODE == 2:
+        cur_frame_idx = int(cam.get(cv2.CAP_PROP_POS_FRAMES)) - 1
+        cur_source = "video"
+    else:
+        cur_frame_idx = recorder.push(frame)
+        cur_source = "recording"
 
     # shot analysis
     delay, result = scoreDetectionMod.predict(frame)
@@ -761,7 +768,8 @@ while True:
             "shot_pos": shooter_pos,
             "shot_zone": zone,   # "level_1" 或 "level_2"
             "shot_spot": spot,   # 5個方位: left_corner, left_wing, center, right_wing, right_corner
-            "trigger_frame": cur_video_frame  # 球進入籃框區域的影片幀編號 (影片模式才有)
+            "trigger_frame": cur_frame_idx,   # 球進入籃框區域的幀編號
+            "trigger_source": cur_source      # "video" 或 "recording"
         }
         print(f"[SHOT TRIGGER] 鎖定 ID:{shooter_id} ({shooter_role}) | 點位: {spot} x {zone}")
 
@@ -804,25 +812,28 @@ while True:
         }
         shot_display_timer = 45
 
-        # ---- 得分事件記錄 (只有影片模式；分析結束後剪成精彩特輯) ----
-        if MODE == 2 and cur_video_frame is not None and result["shot_result"] == "score":
-            trig = active_shot_info.get("trigger_frame") if active_shot_info is not None else None
+        # ---- 得分事件記錄 (分析結束後剪成精彩特輯) ----
+        if cur_frame_idx is not None and result["shot_result"] == "score":
+            trig = None
+            if active_shot_info is not None and active_shot_info.get("trigger_source") == cur_source:
+                trig = active_shot_info.get("trigger_frame")
             if trig is not None:
-                release_frame = max(0, trig - SHOT_POS_LOOKBACK)      # 估計的出手幀
+                release_frame = max(0, trig - SHOT_POS_LOOKBACK)          # 估計的出手幀
             else:
-                release_frame = max(0, cur_video_frame - int(2 * rate))  # 沒有觸發紀錄時的備案
+                release_frame = max(0, cur_frame_idx - int(2 * rate))      # 沒有觸發紀錄時的備案
             highlight_events.append({
+                "source": cur_source,
                 "release_frame": int(release_frame),
                 "trigger_frame": None if trig is None else int(trig),
-                "score_frame": int(cur_video_frame),
+                "score_frame": int(cur_frame_idx),
                 "release_time_sec": round(release_frame / rate, 2) if rate else None,
                 "shooter_id": result["shooter_id"],
                 "shooter_role": result["shooter_role"],
                 "spot": result["shot_spot"],
                 "zone": result["shot_zone"],
             })
-            print(f"[HIGHLIGHT] 記錄得分事件 #{len(highlight_events)}: 出手約 F{release_frame} "
-                  f"(≈{release_frame / rate if rate else 0:.1f}s) | {result['shot_spot']} x {result['shot_zone']}")
+            print(f"[HIGHLIGHT] 記錄得分事件 #{len(highlight_events)} ({cur_source}): 出手約 F{release_frame} "
+                  f"| {result['shot_spot']} x {result['shot_zone']}")
         active_shot_info = None  
     else:
         result["shooter_id"] = None
@@ -1047,19 +1058,43 @@ if MODE != 0:
 
 
 # ===============================================================
-# 分析結束：把得分事件剪成精彩特輯 (只有影片檔模式)
+# 分析結束：把得分事件剪成精彩特輯
+#   影片檔模式：從原始影片剪；NDI / 攝影機模式：從分析時錄下的錄影檔剪
 # ===============================================================
-if highlight_events and VIDEO_PATH:
-    events_path = save_events(highlight_events, VIDEO_PATH, HIGHLIGHT_DIR)
+rec_times = recorder.close()   # 停止錄影 (沒錄過會回傳空 list)
+
+video_events = [e for e in highlight_events if e["source"] == "video"]
+rec_events = [e for e in highlight_events if e["source"] == "recording"]
+
+if video_events and VIDEO_PATH:
+    events_path = save_events(video_events, VIDEO_PATH, HIGHLIGHT_DIR)
     print(f"[HIGHLIGHT] 事件已存到 {events_path}")
     print("[HIGHLIGHT] 之後想換秒數，不用重跑分析：python highlight_clip.py <事件檔> --pre 3 --post 2")
-    make_highlight_reel(VIDEO_PATH, highlight_events,
+    make_highlight_reel(VIDEO_PATH, video_events,
                         pre_sec=HIGHLIGHT_PRE_SEC, post_sec=HIGHLIGHT_POST_SEC,
                         out_dir=HIGHLIGHT_DIR)
-elif MODE == 2:
+
+if rec_events and rec_times:
+    events_path = save_events(rec_events, recorder.path, HIGHLIGHT_DIR, frame_times=rec_times)
+    print(f"[HIGHLIGHT] 事件已存到 {events_path}")
+    make_highlight_reel(recorder.path, rec_events,
+                        pre_sec=HIGHLIGHT_PRE_SEC, post_sec=HIGHLIGHT_POST_SEC,
+                        out_dir=HIGHLIGHT_DIR, frame_times=rec_times)
+
+if not highlight_events:
     print("[HIGHLIGHT] 這次分析沒有偵測到得分，不產生特輯。")
 
-#-------------------------------------
-# 新增進球剪輯(僅mode2)
-# 之後想換秒數，不用重跑分析：python highlight_clip.py <事件檔> --pre 3 --post 2
-#-------------------------------------
+# 錄影檔：沒有得分事件，或設定不保留時刪除
+if rec_times and (not rec_events or not KEEP_RECORDING):
+    try:
+        os.remove(recorder.path)
+        print(f"[REC] 已刪除錄影檔：{recorder.path}")
+    except OSError as e:
+        print(f"[REC] 無法刪除錄影檔：{e}")
+elif rec_times:
+    print(f"[REC] 保留錄影檔：{recorder.path}")
+
+
+#----------------------------
+# 新增 mode 0 和 mode 1 highlight剪輯
+#---------------------------
