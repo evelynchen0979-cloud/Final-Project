@@ -5,6 +5,7 @@
 from multiprocessing.pool import TERMINATE
 from court_calib import (CourtCalibrator, select_source_ui, pick_video_file,
                                get_src_for_frame, load_saved_src, capture_from_open_camera)
+from highlight_clip import make_highlight_reel, save_events
 
 # ---------------------------------------------------------------
 # 程式一啟動就先跳出 UI，選擇輸入來源 (在載入模型之前，所以會很快出現)
@@ -293,6 +294,7 @@ def classify_all_players_roles(frame_bgr, tracked_xyxy, tracked_ids):
 
 # === 升級版 V3：超穩定「持球快取」與「0.5秒飛行屏蔽」演算法 ===
 active_shot_info = None      
+highlight_events = []        # 影片模式下記錄的得分事件，分析結束後用來剪特輯
 last_completed_shot = None   
 shot_display_timer = 0       
 was_detecting_shot = False   
@@ -303,6 +305,9 @@ ball_owners = deque(maxlen=90)
 # ---- 出手者 / 出手位置的回溯設定 ----
 SHOT_POS_LOOKBACK = 15       # 出手位置 = 觸發前這麼多幀的位置 (約 0.5 秒，小朋友近距離投籃可再調小)
 OWNER_MAX_AGE = 45           # 最後持球紀錄離觸發超過這麼多幀 (約 1.5 秒)，視為球被遮擋太久
+HIGHLIGHT_PRE_SEC = 2.5      # 精彩特輯：出手前幾秒
+HIGHLIGHT_POST_SEC = 2.5     # 精彩特輯：出手後幾秒
+HIGHLIGHT_DIR = "highlights" # 特輯與事件檔的輸出資料夾
 FALLBACK_POS_LOOKBACK = 25   # 完全沒有持球紀錄時，改用主球員並倒轉這麼多幀
 
 
@@ -606,8 +611,13 @@ def on_release(key):
         return False
 
 
+_keyboard_listener = None
+
+
 def keyboard_detector():
+    global _keyboard_listener
     with keyboard.Listener(on_release=on_release) as listener:
+        _keyboard_listener = listener
         listener.join()
         print("Stopped detecting keyboard.")
 
@@ -636,13 +646,10 @@ while True:
         ret, frame = cam.read()
 
         if MODE == 2 and not ret:
-            # cam = cv2.VideoCapture("poster.mp4")
-            cam = cv2.VideoCapture(VIDEO_PATH)  # 影片播完就重新播放
-            ret, frame = cam.read()
-
-            if rate != int(cam.get(cv2.CAP_PROP_FPS)):
-                rate = int(cam.get(cv2.CAP_PROP_FPS))
-                scoreDetectionMod = ScoreDetectionModule(rate-5, calib=calib)
+            # 影片播完：這一次分析結束 (不再重播)，接著剪精彩特輯
+            print("[VIDEO] 影片播放完畢，分析結束。")
+            TERMINATE_BACKEND = True
+            break
 
         # ADDED: GoPro / camera recovery
         if MODE == 1:
@@ -669,6 +676,9 @@ while True:
             print("[FRAME ERROR] Failed to read frame.")
             time.sleep(0.1)
             continue
+
+    # 影片模式：目前這一幀在影片中的編號 (0 起算)，用來記錄得分事件
+    cur_video_frame = int(cam.get(cv2.CAP_PROP_POS_FRAMES)) - 1 if MODE == 2 else None
 
     # shot analysis
     delay, result = scoreDetectionMod.predict(frame)
@@ -750,7 +760,8 @@ while True:
             "shooter_role": shooter_role,
             "shot_pos": shooter_pos,
             "shot_zone": zone,   # "level_1" 或 "level_2"
-            "shot_spot": spot    # 5個方位: left_corner, left_wing, center, right_wing, right_corner
+            "shot_spot": spot,   # 5個方位: left_corner, left_wing, center, right_wing, right_corner
+            "trigger_frame": cur_video_frame  # 球進入籃框區域的影片幀編號 (影片模式才有)
         }
         print(f"[SHOT TRIGGER] 鎖定 ID:{shooter_id} ({shooter_role}) | 點位: {spot} x {zone}")
 
@@ -792,6 +803,26 @@ while True:
             "role": result["shooter_role"]
         }
         shot_display_timer = 45
+
+        # ---- 得分事件記錄 (只有影片模式；分析結束後剪成精彩特輯) ----
+        if MODE == 2 and cur_video_frame is not None and result["shot_result"] == "score":
+            trig = active_shot_info.get("trigger_frame") if active_shot_info is not None else None
+            if trig is not None:
+                release_frame = max(0, trig - SHOT_POS_LOOKBACK)      # 估計的出手幀
+            else:
+                release_frame = max(0, cur_video_frame - int(2 * rate))  # 沒有觸發紀錄時的備案
+            highlight_events.append({
+                "release_frame": int(release_frame),
+                "trigger_frame": None if trig is None else int(trig),
+                "score_frame": int(cur_video_frame),
+                "release_time_sec": round(release_frame / rate, 2) if rate else None,
+                "shooter_id": result["shooter_id"],
+                "shooter_role": result["shooter_role"],
+                "spot": result["shot_spot"],
+                "zone": result["shot_zone"],
+            })
+            print(f"[HIGHLIGHT] 記錄得分事件 #{len(highlight_events)}: 出手約 F{release_frame} "
+                  f"(≈{release_frame / rate if rate else 0:.1f}s) | {result['shot_spot']} x {result['shot_zone']}")
         active_shot_info = None  
     else:
         result["shooter_id"] = None
@@ -1002,6 +1033,10 @@ while True:
         break
 
 
+# 影片自己播完時，鍵盤監聽還在等 Esc，這裡主動停掉它
+if _keyboard_listener is not None:
+    _keyboard_listener.stop()
+
 t_sock.join()
 t_keyb.join()
 
@@ -1009,3 +1044,22 @@ print(img_counter//(time.time()-start))
 
 if MODE != 0:
     cam.release()
+
+
+# ===============================================================
+# 分析結束：把得分事件剪成精彩特輯 (只有影片檔模式)
+# ===============================================================
+if highlight_events and VIDEO_PATH:
+    events_path = save_events(highlight_events, VIDEO_PATH, HIGHLIGHT_DIR)
+    print(f"[HIGHLIGHT] 事件已存到 {events_path}")
+    print("[HIGHLIGHT] 之後想換秒數，不用重跑分析：python highlight_clip.py <事件檔> --pre 3 --post 2")
+    make_highlight_reel(VIDEO_PATH, highlight_events,
+                        pre_sec=HIGHLIGHT_PRE_SEC, post_sec=HIGHLIGHT_POST_SEC,
+                        out_dir=HIGHLIGHT_DIR)
+elif MODE == 2:
+    print("[HIGHLIGHT] 這次分析沒有偵測到得分，不產生特輯。")
+
+#-------------------------------------
+# 新增進球剪輯(僅mode2)
+# 之後想換秒數，不用重跑分析：python highlight_clip.py <事件檔> --pre 3 --post 2
+#-------------------------------------
