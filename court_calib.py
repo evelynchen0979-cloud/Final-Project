@@ -219,15 +219,49 @@ class CourtCalibrator:
         """
         把球場線用反向 homography 投回「原始攝影機畫面」。
         用來檢查：畫出來的線有沒有和畫面中真實的線對上。
+
+        相機離球場很近時，半場線、邊線的後半段會落在「相機後方」(看不到的地方)。
+        那些點用 homography 算出來會翻到畫面的另一邊，把線連成一個大 X。
+        所以這裡把每條線切成很多小點，只畫「在相機前方」的部分。
         """
         img = frame.copy()
         Hinv = np.linalg.inv(self.H_mat)
+
+        # 以禁區中心為基準，判斷哪一側是「相機前方」(齊次座標 w 的正負號)
+        center = self.dst.mean(axis=0)
+        ref_w = (Hinv @ np.array([center[0], center[1], 1.0]))[2]
+        ref_sign = 1.0 if ref_w >= 0 else -1.0
+
         for name, (pts, color) in self.court_lines_m().items():
-            canvas = np.array([self._m2px(x, y) for x, y in pts], dtype=np.float32)
-            orig = cv2.perspectiveTransform(canvas.reshape(-1, 1, 2), Hinv)
-            orig = np.clip(orig, -20000, 20000)
-            cv2.polylines(img, [np.round(orig).astype(np.int32)],
-                          False, color, thickness, cv2.LINE_AA)
+            canvas = np.array([self._m2px(x, y) for x, y in pts], dtype=np.float64)
+
+            # 沿著線每約 4 個俯視圖像素取一個點
+            dense = [canvas[0]]
+            for p0, p1 in zip(canvas[:-1], canvas[1:]):
+                n = max(1, int(np.ceil(np.linalg.norm(p1 - p0) / 4.0)))
+                for t in np.linspace(0.0, 1.0, n + 1)[1:]:
+                    dense.append(p0 + (p1 - p0) * t)
+            dense = np.array(dense)
+
+            hom = np.c_[dense, np.ones(len(dense))] @ Hinv.T      # N x 3
+            w = hom[:, 2] * ref_sign
+            ok = w > 1e-6                                          # 只留相機前方的點
+            xy = hom[:, :2] / np.where(ok, hom[:, 2], 1.0)[:, None]
+            ok &= np.all(np.abs(xy) < 20000, axis=1)
+
+            # 把連續的「可見」點切成一段一段來畫
+            i, n_pts = 0, len(ok)
+            while i < n_pts:
+                if not ok[i]:
+                    i += 1
+                    continue
+                j = i
+                while j + 1 < n_pts and ok[j + 1]:
+                    j += 1
+                if j > i:
+                    cv2.polylines(img, [np.round(xy[i:j + 1]).astype(np.int32).reshape(-1, 1, 2)],
+                                  False, color, thickness, cv2.LINE_AA)
+                i = j + 1
         return img
 
     # ------------------------------------------------------------------
