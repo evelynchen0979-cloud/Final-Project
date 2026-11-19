@@ -6,6 +6,8 @@ highlight_clip.py  ——  依得分事件，從原始影片 / 分析時的錄�
 
     python highlight_clip.py highlights/xxx_events.json --pre 3 --post 2
 """
+#修改mode 1影片過急的狀況
+
 import argparse
 import bisect
 import json
@@ -107,13 +109,27 @@ def merge_segments(segments):
     return [tuple(x) for x in merged]
 
 
+def merge_time_segments(segments):
+    """把重疊的 (開始秒, 結束秒) 區間合併。"""
+    merged = []
+    for s, e in sorted(segments):
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return [tuple(x) for x in merged]
+
+
 def make_highlight_reel(video_path, events, pre_sec=2.5, post_sec=2.5,
                         out_dir="highlights", out_path=None, frame_times=None):
     """
     events: 每筆至少要有 "release_frame" (出手幀編號，0 起算)。
     每個得分剪出 [出手前 pre_sec 秒, 出手後 post_sec 秒]，重疊的會合併，最後輸出成一支影片 (無聲)。
-    frame_times: 錄影檔 (NDI / 攝影機) 每幀的時間戳記。有提供時，「幾秒」依真實時間計算，
-                 輸出影片也用實測的 fps，播放速度才會是真實速度。
+
+    frame_times: 錄影檔 (NDI / 攝影機) 每幀被讀取的時間戳記。有提供時：
+      - 「幾秒」依真實時間計算；
+      - 因為分析迴圈每幀花的時間不固定 (投籃偵測時會變慢)，輸出影片會依時間戳記重新取樣成固定 fps
+        (慢的地方重複畫面)，播放速度才會和真實一致，不會忽快忽慢。
     回傳輸出檔案路徑；沒有事件或失敗則回傳 None。
     """
     if not events:
@@ -128,29 +144,6 @@ def make_highlight_reel(video_path, events, pre_sec=2.5, post_sec=2.5,
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    segs = []
-    if frame_times:
-        n = len(frame_times)
-        for ev in events:
-            rf = min(max(int(ev["release_frame"]), 0), n - 1)
-            rt = frame_times[rf]
-            s = bisect.bisect_left(frame_times, rt - pre_sec)
-            e = bisect.bisect_right(frame_times, rt + post_sec) - 1
-            segs.append((s, e))
-        duration = frame_times[-1] - frame_times[0]
-        out_fps = (n - 1) / duration if n > 1 and duration > 0 else fps
-    else:
-        pre_f, post_f = int(round(pre_sec * fps)), int(round(post_sec * fps))
-        for ev in events:
-            rf = int(ev["release_frame"])
-            s = max(0, rf - pre_f)
-            e = rf + post_f
-            if total > 0:
-                e = min(e, total - 1)
-            segs.append((s, e))
-        out_fps = fps
-    merged = merge_segments(segs)
-
     if out_path is None:
         os.makedirs(out_dir, exist_ok=True)
         stem = os.path.splitext(os.path.basename(video_path))[0]
@@ -163,33 +156,85 @@ def make_highlight_reel(video_path, events, pre_sec=2.5, post_sec=2.5,
         cap.release()
         return None
     h, w = frame.shape[:2]
-    writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), out_fps, (w, h))
+    writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
     if not writer.isOpened():
         print("[HIGHLIGHT] 無法建立輸出影片。")
         cap.release()
         return None
 
-    print(f"[HIGHLIGHT] {len(events)} 個得分 -> {len(merged)} 段 | 前 {pre_sec}s / 後 {post_sec}s | fps={out_fps:.2f}")
+    written = 0
 
-    # 依序讀取影片
-    last_end = merged[-1][1]
-    idx, seg_i, written = 0, 0, 0
-    while True:
-        while seg_i < len(merged) and idx > merged[seg_i][1]:
-            seg_i += 1
-        if seg_i < len(merged) and merged[seg_i][0] <= idx <= merged[seg_i][1]:
-            writer.write(frame)
-            written += 1
-        idx += 1
-        if idx > last_end:
-            break
-        ret, frame = cap.read()
-        if not ret:
-            break
+    if frame_times:
+        # ---------- NDI / 攝影機：依時間戳記重新取樣成固定 fps ----------
+        n = len(frame_times)
+        duration = frame_times[-1] - frame_times[0]
+        measured = (n - 1) / duration if n > 1 and duration > 0 else 0.0
+        tsegs = []
+        for ev in events:
+            rf = min(max(int(ev["release_frame"]), 0), n - 1)
+            rt = frame_times[rf]
+            tsegs.append((rt - pre_sec, rt + post_sec))
+        merged_t = merge_time_segments(tsegs)
+        print(f"[HIGHLIGHT] {len(events)} 個得分 -> {len(merged_t)} 段 | 前 {pre_sec}s / 後 {post_sec}s | "
+              f"輸出 {fps:.1f} fps (分析實測平均 {measured:.1f} fps)")
+
+        state = {"idx": 0, "frame": frame}
+
+        def advance(target):
+            while state["idx"] < target:
+                ok, f = cap.read()
+                if not ok:
+                    break
+                state["frame"] = f
+                state["idx"] += 1
+            return state["frame"]
+
+        for t0, t1 in merged_t:
+            t0, t1 = max(t0, frame_times[0]), min(t1, frame_times[-1])
+            if t1 < t0:
+                continue
+            k = 0
+            while True:
+                t = t0 + k / fps
+                if t > t1:
+                    break
+                idx = min(max(bisect.bisect_right(frame_times, t) - 1, 0), n - 1)
+                writer.write(advance(idx))
+                written += 1
+                k += 1
+    else:
+        # ---------- 影片檔：幀編號 / 原始 fps 即可 ----------
+        pre_f, post_f = int(round(pre_sec * fps)), int(round(post_sec * fps))
+        segs = []
+        for ev in events:
+            rf = int(ev["release_frame"])
+            s_f = max(0, rf - pre_f)
+            e_f = rf + post_f
+            if total > 0:
+                e_f = min(e_f, total - 1)
+            segs.append((s_f, e_f))
+        merged = merge_segments(segs)
+        print(f"[HIGHLIGHT] {len(events)} 個得分 -> {len(merged)} 段 | 前 {pre_sec}s / 後 {post_sec}s | fps={fps:.2f}")
+
+        # 依序讀取影片 
+        last_end = merged[-1][1]
+        idx, seg_i = 0, 0
+        while True:
+            while seg_i < len(merged) and idx > merged[seg_i][1]:
+                seg_i += 1
+            if seg_i < len(merged) and merged[seg_i][0] <= idx <= merged[seg_i][1]:
+                writer.write(frame)
+                written += 1
+            idx += 1
+            if idx > last_end:
+                break
+            ret, frame = cap.read()
+            if not ret:
+                break
 
     writer.release()
     cap.release()
-    print(f"[HIGHLIGHT] 完成：{out_path} ({written} 幀 ≈ {written / out_fps:.1f} 秒)")
+    print(f"[HIGHLIGHT] 完成：{out_path} ({written} 幀 ≈ {written / fps:.1f} 秒)")
     return out_path
 
 
